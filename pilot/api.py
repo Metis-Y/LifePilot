@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from .config import ROOT, chat_ready, configured_store, load_settings
 from .graph import Run
-from .store import uid, dump
+from .store import uid, dump, preference_key
 from .tools import connect
 
 load_settings()
@@ -70,11 +70,9 @@ def create_app(database=None):
     @app.post("/api/memories")
     def remember(memory: Memory, request: Request):
         body = memory.body.strip()
-        if not body:
+        if not preference_key(body):
             raise HTTPException(422, "请输入偏好")
-        with request.app.state.store.tx() as q:
-            if not q("SELECT id FROM memories WHERE body=? AND kind='semantic'", (body,)).fetchone():
-                q("INSERT INTO memories VALUES (?,'semantic',?,NULL)", (uid(), body))
+        request.app.state.store.save_preference(body)
         return {"ok": True}
 
     @app.post("/api/chat")

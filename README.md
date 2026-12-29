@@ -47,7 +47,7 @@ npm.cmd run build
 | PILOT_EMBED_MODEL | 可选。留空使用中文双字片段检索，启用后结合向量相似度。PILOT_EMBED_BASE_URL 与聊天服务不同则需独立的 PILOT_EMBED_API_KEY |
 | PILOT_CONTEXT_TOKENS | 会话压缩预算。达到 75% 时合并旧摘要和新增对话，原始历史仍可查看。不同模型的本地分词计数可能有差异 |
 | PILOT_PG_HOST、PILOT_PG_PORT、PILOT_PG_USER、PILOT_PG_DATABASE、PILOT_PG_PASSWORD | 可用 PILOT_DSN 替代。启动时使用 lifepilot schema。配置了 PostgreSQL 但连接失败时会报错，防止误写另一份库 |
-| PILOT_REDIS_HOST、PILOT_REDIS_PORT、PILOT_REDIS_DB、PILOT_REDIS_PASSWORD | 可选。统一使用 0 号库和 `lifepilot:` 键前缀。只缓存学习、个人两类只读数据，过期时间 300 秒。连接异常时直接查库 |
+| PILOT_REDIS_HOST、PILOT_REDIS_PORT、PILOT_REDIS_DB、PILOT_REDIS_PASSWORD | 可选。统一使用 0 号库和 `lifepilot:` 键前缀。课程和个人日历缓存 5 分钟，活跃会话上下文在最后一次读写 30 分钟后过期。未命中或连接异常时读取数据库 |
 
 评审和向量服务留空地址时沿用聊天服务地址。只有地址相同才会复用主密钥。切换到其他地址时请分别设置密钥。
 

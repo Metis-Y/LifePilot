@@ -9,6 +9,7 @@ from uuid import uuid4
 from redis.exceptions import RedisError
 
 from .config import REDIS_PREFIX, connect_pg
+from .context_cache import ContextCache, Snapshot, validate_tool_links
 from .seed import fixtures
 
 
@@ -18,6 +19,20 @@ def dump(value):
 
 def uid():
     return uuid4().hex
+
+
+def preference_key(body):
+    return "".join(body.casefold().split()).rstrip("。.!！")
+
+
+def context_message(row):
+    """Map existing SQL rows to native messages without leaking UI metadata."""
+    meta = json.loads(row["meta"])
+    message = {"id": row["id"], "role": row["role"], "content": row["body"]}
+    for key in ("tool_calls", "tool_call_id"):
+        if key in meta:
+            message[key] = meta[key]
+    return message
 
 
 class Store:
@@ -55,6 +70,7 @@ class Store:
                 q("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,0)", events, many=True)
                 q("INSERT INTO notices VALUES (?,?,?)", notes, many=True)
                 q("INSERT INTO memories VALUES (?,?,?,NULL)", memories, many=True)
+        self.context_cache = ContextCache(cache, self.cache_id) if cache is not None else None
 
     @contextmanager
     def tx(self, write=True):
@@ -88,6 +104,29 @@ class Store:
         with self.tx(write=False) as q:
             return [dict(row) for row in q(sql, args).fetchall()]
 
+    def save_preference(self, body, embedding=None, *, replace=None):
+        """Serialize short writes and compare the original text again after model review."""
+        body = body.strip()
+        key = preference_key(body)
+        if not key or len(body) > 400:
+            raise ValueError("偏好为空或过长")
+        with self.tx() as q:
+            if self.dsn:
+                q("SELECT value FROM instance WHERE name='cache_id' FOR UPDATE")
+            for row in q("SELECT id,body FROM memories WHERE kind='semantic'").fetchall():
+                if preference_key(row["body"]) == key:
+                    return {"status": "duplicate", "id": row["id"]}
+            if replace:
+                updated = q("""UPDATE memories SET body=?,embedding=?
+                               WHERE id=? AND kind='semantic' AND body=?""",
+                            (body, embedding, replace["id"], replace["body"]))
+                if updated.rowcount != 1:
+                    return {"status": "uncertain"}
+                return {"status": "updated", "id": replace["id"]}
+            key_id = uid()
+            q("INSERT INTO memories VALUES(?,'semantic',?,?)", (key_id, body, embedding))
+            return {"status": "added", "id": key_id}
+
     def events(self, day, domain=None):
         # Cache only immutable fixture data. Work and all-domain reads must reflect approvals immediately.
         cached = self.cache is not None and domain in ("study", "life")
@@ -119,34 +158,61 @@ class Store:
         rows = self.rows("SELECT * FROM messages WHERE thread_id=? ORDER BY id", (thread,))
         proposals = {p["id"]: p["status"] for p in self.rows(
             "SELECT id,status FROM proposals WHERE thread_id=?", (thread,))}
+        visible = []
         for row in rows:
             meta = row["meta"] = json.loads(row["meta"])
+            if row["role"] == "tool" or "tool_calls" in meta:
+                continue
             if meta.get("proposal"):
                 meta["proposal"]["status"] = proposals[meta["proposal"]["id"]]
-        return rows
+            visible.append(row)
+        return visible
+
+    def _load_context(self, thread):
+        with self.tx(write=False) as q:
+            info = q("""SELECT t.summary, t.cursor, p.payload FROM threads t
+                        LEFT JOIN proposals p ON p.thread_id=t.id AND p.status='pending'
+                        WHERE t.id=?""", (thread,)).fetchone()
+            if not info:
+                return None
+            rows = q("SELECT id,role,body,meta FROM messages WHERE thread_id=? AND id>? ORDER BY id",
+                     (thread, info["cursor"])).fetchall()
+        return Snapshot(thread=thread, summary=info["summary"], cursor=info["cursor"],
+                        messages=[context_message(row) for row in rows],
+                        pending=json.loads(info["payload"]) if info["payload"] else None)
 
     def context(self, thread):
-        info = self.rows("SELECT * FROM threads WHERE id=?", (thread,))
-        if not info:
-            return "", [], None
-        rows = self.rows("SELECT id,role,body FROM messages WHERE thread_id=? AND id>? ORDER BY id",
-                         (thread, info[0]["cursor"]))
-        pending = self.rows("SELECT payload FROM proposals WHERE thread_id=? AND status='pending'", (thread,))
-        return info[0]["summary"], rows, json.loads(pending[0]["payload"]) if pending else None
+        data = (self.context_cache.read(thread, self._load_context)
+                if self.context_cache else self._load_context(thread))
+        return (data.summary, data.messages, data.pending) if data else ("", [], None)
 
-    def save_turn(self, thread, question, reply, meta, change, summary, cursor):
+    def save_turn(self, thread, question, reply, meta, change, summary, cursor, tool_messages=()):
+        validate_tool_links(tool_messages)
+        replace_pending = bool(change) or meta.get("route", {}).get("intent") == "plan"
         with self.tx() as q:
-            q("INSERT INTO threads(id,title) VALUES(?,?) ON CONFLICT(id) DO NOTHING", (thread, question[:28]))
+            created = q("INSERT INTO threads(id,title) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
+                        (thread, question[:28])).rowcount == 1
             if cursor:
                 q("UPDATE threads SET summary=?,cursor=? WHERE id=?", (summary, cursor, thread))
-            if change or meta.get("route", {}).get("intent") == "plan":
+            if replace_pending:
                 q("UPDATE proposals SET status='stale' WHERE thread_id=? AND status='pending'", (thread,))
             if change:
                 pid = uid()
                 q("INSERT INTO proposals VALUES(?,?,?,'pending')", (pid, thread, dump(change)))
                 meta["proposal"] = dict(change, id=pid, status="pending")
-            q("INSERT INTO messages(thread_id,role,body,meta) VALUES(?,?,?,?)",
-              [(thread, "user", question, "{}"), (thread, "assistant", reply, dump(meta))], many=True)
+            records = [(thread, "user", question, "{}")]
+            for item in tool_messages:
+                links = {k: item[k] for k in ("tool_calls", "tool_call_id") if k in item}
+                records.append((thread, item["role"], item["content"], dump(links)))
+            records.append((thread, "assistant", reply, dump(meta)))
+            placeholders = ",".join(["(?,?,?,?)"] * len(records))
+            rows = q(f"""INSERT INTO messages(thread_id,role,body,meta) VALUES {placeholders}
+                         RETURNING id,role,body,meta""",
+                     tuple(v for record in records for v in record)).fetchall()
+        if self.context_cache:
+            messages = sorted((context_message(r) for r in rows), key=lambda r: r["id"])
+            self.context_cache.append(thread, messages, created=created, cursor=cursor,
+                                      summary=summary, replace_pending=replace_pending, pending=change)
 
     def decide(self, pid, accept):
         with self.tx() as q:
@@ -170,6 +236,8 @@ class Store:
                         raise RuntimeError("回读失败")
                     message = f"已将 {p['day']} 的{p['title']}调整到 {p['start']}–{p['end']}。"
                     q("INSERT INTO memories VALUES(?,'episodic',?,NULL)", (uid(), message))
-            q("INSERT INTO messages(thread_id,role,body,meta) VALUES(?,'assistant',?,'{}')",
-              (row["thread_id"], message))
-            return {"status": status, "message": message}
+            saved = q("""INSERT INTO messages(thread_id,role,body,meta) VALUES(?,'assistant',?,'{}')
+                         RETURNING id,role,body,meta""", (row["thread_id"], message)).fetchone()
+        if self.context_cache:
+            self.context_cache.append(row["thread_id"], [context_message(saved)], replace_pending=True)
+        return {"status": status, "message": message}

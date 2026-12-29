@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import date
 import pytest
 from fastapi.testclient import TestClient
@@ -63,6 +64,10 @@ async def test_fault_does_not_plan(store):
     result = await task(store).execute(fault)
     assert "学习来源不可用" in result["reply"]
     assert "proposal" not in result["meta"]
+    messages = store.context("a")[1]
+    study = next(c for c in messages[1]["tool_calls"] if c["function"]["name"] == "read_courses")
+    responses = {m["tool_call_id"]: json.loads(m["content"]) for m in messages if m["role"] == "tool"}
+    assert len(responses) == 3 and responses[study["id"]] == {"error": "来源不可用"}
 
 
 @pytest.mark.asyncio
@@ -94,12 +99,15 @@ async def test_model_controls_selection_and_time(store):
             self.name = "test"
         def count(self, text):
             return len(text)
-        async def ask(self, schema, instruction, data):
+        async def request_read(self, messages, tool, day, domain):
+            name = tool["function"]["name"]
+            return {"id": "call_" + name, "name": name, "args": {"day": day}}
+        async def ask(self, schema, instruction, data, *, messages=None, tool=None):
             if schema is Route:
                 return Route(intent="plan", day=DAY, domains=["work"])
             if schema is Report:
                 return Report(text="已读取")
-            assert schema is Answer and len(data["sources"]) == 3
+            assert schema is Answer and sum(m["role"] == "tool" for m in messages) == 3
             return Answer(text="试试十七点", change=Shift(event_id=f"work-{DAY}", start="17:00", end="17:45"))
     result = await task(store, "帮我处理一下", model=Stub()).execute()
     assert result["meta"]["proposal"]["start"] == "17:00"
@@ -115,7 +123,9 @@ async def test_summary_threshold(store):
     assert not first["meta"]["compressed"]
     second = await task(store, "明天的课程", model=model).execute()
     assert second["meta"]["compressed"]
-    assert len(store.context("a")[1]) == 2
+    messages = store.context("a")[1]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "assistant"]
+    assert messages[1]["tool_calls"][0]["id"] == messages[2]["tool_call_id"]
     assert len(store.history("a")) == 4
 
 

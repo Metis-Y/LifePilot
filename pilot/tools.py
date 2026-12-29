@@ -1,8 +1,8 @@
-"""MCP in-memory transport, with separate read and approval capabilities."""
+"""MCP in-memory transport with scoped reading, preference and approval tools."""
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -10,7 +10,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 READ_TOOLS = {"work": "read_work", "study": "read_courses", "life": "read_personal"}
 
 
-def server_for(store, approval=False):
+def server_for(store, approval=False, *, memory=None):
     server = FastMCP("LifePilot")
 
     if approval:
@@ -19,6 +19,12 @@ def server_for(store, approval=False):
             """Apply or reject the saved proposal after explicit user approval."""
             return await asyncio.to_thread(store.decide, proposal_id, accept)
         return server
+
+    if memory is not None:
+        @server.tool()
+        async def save_memory(content: str, kind: Literal["semantic"] = "semantic") -> dict[str, Any]:
+            """保存用户本轮明确表达的长期偏好。content 必须逐字摘录一个偏好，不含其他任务。"""
+            return await memory(content)
 
     @server.tool()
     async def read_work(day: str) -> dict[str, Any]:
@@ -43,18 +49,26 @@ def server_for(store, approval=False):
 
 
 @asynccontextmanager
-async def connect(store, approval=False):
+async def connect(store, approval=False, *, memory=None):
     async with create_connected_server_and_client_session(
-        server_for(store, approval), read_timeout_seconds=timedelta(seconds=15)
+        server_for(store, approval, memory=memory), read_timeout_seconds=timedelta(seconds=15)
     ) as client:
-        names = {tool.name for tool in (await client.list_tools()).tools}
+        schemas = {
+            tool.name: {"type": "function", "function": {
+                "name": tool.name, "description": tool.description or "", "parameters": tool.inputSchema,
+            }}
+            for tool in (await client.list_tools()).tools
+        }
 
         async def call(name, args):
-            if name not in names:
+            if name not in schemas:
                 raise ValueError("未注册的 MCP 工具")
-            result = await client.call_tool(name, args)
+            # Saving a preference can involve embedding and model review.
+            timeout = timedelta(seconds=120) if name == "save_memory" else None
+            result = await client.call_tool(name, args, read_timeout_seconds=timeout)
             if result.isError or result.structuredContent is None:
                 raise RuntimeError("MCP 工具返回异常")
             return result.structuredContent
 
+        call.schemas = schemas
         yield call

@@ -100,12 +100,13 @@ async def evaluate_case(case, store, model, judge=None):
     calls = Counter()
     events = store.events(case.day)
     run = Run(store, thread, case.request, model=model, today=BASE)
-    async with connect(store) as client:
+    async with connect(store, memory=run.remember) as client:
         async def invoke(name, args):
-            calls[name, args["day"]] += 1
+            calls[name, args.get("day")] += 1
             if name == case.fault:
                 raise TimeoutError("simulated failure")
             return await client(name, args)
+        invoke.schemas = client.schemas
         result = await run.execute(invoke)
     meta = result["meta"]
     good = meta["route"]["day"] == case.day
