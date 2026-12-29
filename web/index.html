@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LifePilot · 协调助手</title>
+  <link rel="icon" href="/assets/logo.svg">
+  <link rel="stylesheet" href="/assets/style.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+<div id="app" v-cloak>
+  <div class="veil" v-if="menu||panel" @click="menu=panel=false"></div>
+  <aside class="nav" :class="{open:menu}">
+    <div class="logo"><img src="/assets/logo.svg" alt="">LifePilot</div>
+    <button class="primary new" @click="fresh" :disabled="busy"><plus></plus>新对话</button>
+    <nav>
+      <button v-for="n in pages" :key="n.name" :class="{active:page==n.name}" @click="go(n.name)">
+        <component :is="n.icon"></component>{{ n.name }}
+      </button>
+    </nav>
+    <div class="recents">
+      <small>最近对话</small>
+      <p v-if="!home.threads?.length">对话会保存在这里</p>
+      <div class="scroll">
+        <button v-for="t in home.threads" :key="t.id" :disabled="busy" :class="{selected:t.id===thread}" @click="openThread(t.id)">
+          <message-square></message-square><span>{{ t.title }}</span>
+        </button>
+      </div>
+    </div>
+    <button class="profile" @click="settings=true;menu=false">
+      <span class="avatar">我</span><span>个人空间<small>{{demo?'本地演示':'模型已配置'}}</small></span><settings-2></settings-2>
+    </button>
+  </aside>
+
+  <main>
+    <header><button class="icon mobile" @click="menu=true" aria-label="导航"><menu-icon></menu-icon></button>
+      <h2>{{ page }}</h2>
+      <button class="mode" @click="settings=true"><i></i>{{demo?'离线演示':'模型模式'}}</button>
+      <button class="icon compact" @click="panel=true" aria-label="打开侧栏"><panel-right></panel-right></button>
+    </header>
+
+    <section class="chat" v-show="page==='协调助手'">
+      <div class="scroll talk" ref="talk">
+        <div class="welcome" v-if="!messages.length">
+          <div class="hero">
+            <div class="date">{{ pretty(home.today) }} · 星期{{ week(home.today) }}</div>
+            <h1>{{ greet }}，<br>今天想安排什么？</h1>
+          </div>
+          <div class="examples">
+            <button v-for="item in suggestions" :key="item.title" @click="send(item.text)" :disabled="busy">
+              <div><span class="badge" :class="item.color"><component :is="item.icon"></component></span><arrow-up-right></arrow-up-right></div>
+              <strong>{{ item.title }}</strong><span>{{ item.text }}</span>
+            </button>
+          </div>
+        </div>
+        <div class="messages" v-else>
+          <article v-for="(m,idx) in messages" :key="idx" :class="m.role">
+            <div v-if="m.role==='assistant'" class="by"><img src="/assets/logo.svg" alt="">LifePilot</div>
+            <div class="bubble">{{ m.body }}</div>
+            <template v-if="m.meta?.proposal">
+              <div class="proposal" v-for="p in [m.meta.proposal]">
+                <strong><calendar-clock></calendar-clock>{{p.title}} · {{pretty(p.day)}}</strong>
+                <div class="move"><s>{{p.before}}</s><arrow-right></arrow-right>{{ p.start }}–{{ p.end }}</div>
+                <div v-if="p.status==='pending'" class="actions">
+                  <button class="primary" :disabled="busy" @click="decide(p,'accept')">确认改期</button>
+                  <button :disabled="busy" @click="send('换个时间，重新规划')">换个时间</button>
+                  <button :disabled="busy" @click="decide(p,'cancel')">取消</button>
+                </div>
+                <small v-else>{{statuses[p.status]}}</small>
+              </div>
+            </template>
+            <button class="inspect" v-if="m.meta?.trace" @click="inspect(m.meta)"><workflow></workflow>查看执行轨迹 <chevron-right></chevron-right></button>
+          </article>
+          <div v-if="busy" class="thinking"><loader-circle class="spin"></loader-circle>{{trace.at(-1)?.detail || '正在处理'}}</div>
+        </div>
+      </div>
+      <div class="bottom">
+        <form class="box" @submit.prevent="send(draft)">
+          <textarea v-model="draft" placeholder="发消息，问日程或协调安排…" aria-label="输入消息" rows="2" maxlength="1800"
+            @keydown.enter.exact="enter"></textarea>
+          <div><span><sparkles></sparkles>{{demo?'示例回放':'智能协调'}}</span>
+            <button class="primary send" aria-label="发送" :disabled="busy||!draft.trim()"><arrow-up></arrow-up></button>
+          </div>
+        </form>
+        <small>仅使用模拟数据，改期前会请你确认</small>
+      </div>
+    </section>
+
+    <section v-if="page==='我的日历'" class="scroll other">
+      <div class="row"><h1>{{pretty(day)}} · 星期{{week(day)}}</h1>
+        <div class="step"><button class="icon" @click="choose(shift(day,-1))" aria-label="前一天"><chevron-left></chevron-left></button>
+        <input type="date" aria-label="选择日期" :value="day" @change="choose($event.target.value)">
+        <button class="icon" @click="choose(shift(day,1))" aria-label="后一天"><chevron-right></chevron-right></button></div>
+      </div>
+      <div class="eventcard" v-for="e in events" :key="e.id">
+        <span class="badge" :class="e.domain"><component :is="domain[e.domain].icon"></component></span>
+        <div><strong>{{ e.title }}</strong><p>{{ e.start_at }}–{{ e.end_at }}　{{ e.place }}</p></div>
+        <small>{{domain[e.domain].label}}</small>
+      </div>
+      <p v-if="!events.length">这天没有日程。</p>
+      <button class="primary action" v-if="events.length" :disabled="busy" @click="send('帮我协调 '+day+' 的安排')"><sparkles></sparkles>协调这一天</button>
+    </section>
+    <section v-if="page==='长期记忆'" class="scroll other">
+      <h1>个人偏好与经历</h1>
+      <form class="memory" @submit.prevent="remember">
+        <input v-model="pref" placeholder="添加偏好，例如周三晚上保留运动时间" maxlength="400" aria-label="偏好">
+        <button class="primary" :disabled="!pref.trim()"><plus></plus>保存</button>
+      </form>
+      <div class="tabs"><button v-for="(label,k) in kinds" :class="{on:k===kind}" @click="kind=k">{{label}}</button></div>
+      <div class="mem" v-for="m in memories.filter(m=>m.kind===kind)" :key="m.id"><bookmark></bookmark>{{m.body}}</div>
+    </section>
+  </main>
+
+  <aside class="rail" :class="{open:panel}">
+    <div class="tabs">
+      <button v-for="tab in ['日程','执行轨迹']" :class="{on:side===tab}" @click="side=tab">{{tab}}</button>
+      <button class="compact icon" @click="panel=false" aria-label="关闭"><x></x></button>
+    </div>
+    <div class="scroll schedule" v-if="side==='日程'">
+      <div class="row"><strong>{{day.slice(0,4)}} 年 {{Number(day.slice(5,7))}} 月</strong>
+        <div class="step">
+          <button class="icon" @click="choose(shift(day,-7))" aria-label="上一周"><chevron-left></chevron-left></button>
+          <button @click="choose(home.today)">今天</button>
+          <button class="icon" @click="choose(shift(day,7))" aria-label="下一周"><chevron-right></chevron-right></button>
+        </div>
+      </div>
+      <div class="days">
+        <button v-for="d in days" :class="{current:d===day,today:d===home.today}" @click="choose(d)">
+          <span>{{ week(d) }}</span><b>{{Number(d.slice(-2))}}</b>
+        </button>
+      </div>
+      <div class="agenda-title">{{pretty(day)}}<small>{{events.length}} 项安排</small></div>
+      <div class="agenda" v-for="e in events" :key="e.id">
+        <div class="time"><b>{{ e.start_at }}</b><small>{{ e.end_at }}</small></div>
+        <div class="tile" :class="e.domain">
+          <strong>{{ e.title }}</strong>
+          <small><map-pin></map-pin>{{ e.place }}</small>
+        </div>
+      </div>
+      <p v-if="!events.length">这天没有日程</p>
+      <button v-if="events.length" class="plan" :disabled="busy" @click="send('帮我协调 '+day+' 的安排')"><sparkles></sparkles>协调当日安排</button>
+    </div>
+    <div v-else class="scroll trace">
+      <p v-if="!trace.length">发起一次对话，这里会显示各 Agent 的调用顺序与用时。</p>
+      <div v-for="entry in trace" class="line">
+        <strong>{{entry.node}}</strong><small>{{entry.ms}} ms</small><p>{{entry.detail}}</p>
+      </div>
+      <p v-if="usage!=null">共 {{usage}} Tokens</p>
+      <details v-if="recalled.length"><summary>召回 {{recalled.length}} 条记忆</summary><p v-for="m in recalled">{{m.body}}</p></details>
+    </div>
+  </aside>
+
+  <div v-if="settings" class="modal" @click.self="settings=false">
+    <section><div class="row"><h2>个人空间</h2><button class="icon" aria-label="关闭" @click="settings=false"><x></x></button></div>
+      <p v-if="demo">当前为离线演示。日程取自本地模拟库，示例改期使用预设答案。你可以实际确认并修改本地记录。</p>
+      <p v-else>已启用自选聊天模型。对话、召回的记忆和模拟日程会传给所选服务。</p>
+      <p>当前数据库为 {{home.database}}。{{home.cache_configured?'已配置 Redis 缓存，连接异常时直接查询数据库。':'未启用 Redis 缓存。'}}</p>
+      <p>切换模型时，在项目的 .env 文件中填写服务地址、模型名与密钥，然后重启服务。飞书未连接。</p>
+      <button class="primary action" @click="settings=false">知道了</button>
+    </section>
+  </div>
+  <button class="toast" v-if="error" @click="error=''">{{error}}<x></x></button>
+</div>
+</body>
+</html>

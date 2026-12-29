@@ -1,0 +1,14 @@
+{
+  "name": "lifepilot-ui",
+  "private": true,
+  "scripts": {
+    "build": "esbuild web/main.js --bundle --minify --outfile=web/assets/app.js --define:__VUE_OPTIONS_API__=true --define:__VUE_PROD_DEVTOOLS__=false --define:__VUE_PROD_HYDRATION_MISMATCH_DETAILS__=false"
+  },
+  "dependencies": {
+    "lucide-vue-next": "^0.544.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.10"
+  }
+}

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="244" viewBox="0 0 700 244" fill="none">
+<defs>
+ <linearGradient id="s" x1=".7" x2=".5" y2="1"><stop stop-color="#dcdfff"/><stop offset=".66" stop-color="#ffece6"/><stop offset="1" stop-color="#ffe6c6"/></linearGradient>
+ <linearGradient id="h"><stop stop-color="#ebeaff"/><stop offset=".28" stop-color="#ebeaff" stop-opacity=".92"/><stop offset=".7" stop-color="#eeeaff" stop-opacity="0"/></linearGradient>
+ <linearGradient id="p" x2="0.7" y2=".9"><stop stop-color="#998cff"/><stop offset="1" stop-color="#4435de"/></linearGradient>
+ <linearGradient id="a" x2="0" y2="1"><stop stop-color="#fff2bd"/><stop offset="1" stop-color="#ffbc83"/></linearGradient>
+</defs>
+<path fill="url(#s)" d="M0 0H700V244H0Z"/>
+<circle cx="623" cy="149" r="59" fill="url(#a)"/>
+<path d="M552 89h72c-1-6-9-11-17-10-7-12-24-10-29-1-12-1-21 5-26 11ZM293 117h103c-7-8-21-12-32-12-7-10-22-14-32-12-16 2-19 14-20 14-9 1-14 4-19 10ZM650 58h78V29c-15 3-24 7-28 16-13-4-30-3-50 13Z" fill="white" fill-opacity=".64"/>
+<path d="M236 244V202L325 158 375 173 423 151 468 173 521 149 555 165 617 138 700 171V244" fill="#ccbfe9"/>
+<path d="M277 244 393 176 453 187 505 175 544 186 608 171 641 183 700 148V244" fill="#aea7ea"/>
+<path d="M343 244c104-54 180-31 256-53 44-13 78-10 101 2v51Z" fill="#8f89db"/>
+<path d="M0 214c138-8 196-47 305-34 90 11 163 71 271 64H0Z" fill="#a6a1e8"/>
+<path d="M245 244c65-49 134-55 184-41 98 26 169 38 271-12v53Z" fill="#726aca"/>
+<path fill="url(#h)" d="M0 0H700V244H0Z"/>
+<path d="M298 206c69-78 165-11 144-64-15-36-65 16-17 12 18-2 42-21 61-45" stroke="#7e6bca" stroke-opacity=".85" stroke-width="1.7" stroke-linecap="round" stroke-dasharray="5 6"/>
+<g transform="rotate(7 509 88)">
+<path d="M421 79 584 24 488 103Z" fill="url(#p)"/>
+<path d="M481 95 584 24 501 109 479 134Z" fill="#4133af"/>
+<path d="M479 134 503 111 492 98Z" fill="#9181fe"/>
+<path d="M492 98 584 24 549 139Z" fill="url(#p)"/>
+<path d="m421 79 163-55-103 71 68 44-57-41 92-74Z" fill="#eae6ff"/>
+</g>
+<g fill="#fff"><path d="m384 40 2 8 8 2-8 2-2 8-2-8-8-2 8-2Z"/><path d="m609 29 1.5 5 5 1.5-5 1.5-1.5 5-1.5-5-5-1.5 5-1.5Z"/><circle cx="413" cy="30" r="2.5"/><circle cx="658" cy="88" r="2"/></g></svg>
