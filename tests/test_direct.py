@@ -84,6 +84,152 @@ def db(tmp_path):
     return Store(tmp_path / "direct.db", first=FIRST)
 
 
+class BatchReader(Delegate):
+    """Use the real model adapter with scripted native tool responses."""
+    request_read = Model.request_read
+
+    def __init__(self, *batches, role="study"):
+        super().__init__([read(role, "核对本领域的事项")], [])
+        self.batches = iter(batches)
+
+    async def _invoke(self, prompt, messages, tools, *, parallel):
+        assert parallel
+        self.reads.append(messages)
+        return SimpleNamespace(tool_calls=next(self.batches), invalid_tool_calls=[])
+
+
+@pytest.mark.asyncio
+async def test_parallel_reads_then_dependent_lookup_share_one_turn(db):
+    model = BatchReader(
+        [action("search_messages", sender="周导师"), action("read_courses", day=DAY),
+         action("search_messages", sender="周导师", end=DAY)],
+        [action("read_courses", day=DAY), action("get_task", task_id="ST-101")])
+    barrier = asyncio.Barrier(2)
+    calendar_done = asyncio.Event()
+    async with connect(db) as call:
+        async def gated(name, args):
+            if name == "get_task":
+                assert calendar_done.is_set()
+                return await call(name, args)
+            await asyncio.wait_for(barrier.wait(), 2)
+            if name == "search_messages":
+                assert args == {"domain": "study", "sender": "周导师", "end": DAY}
+                await asyncio.wait_for(calendar_done.wait(), 2)
+            payload = await call(name, args)
+            if name == "read_courses":
+                calendar_done.set()
+            return payload
+        gated.schemas = call.schemas
+        out = await Run(db, "x", "查课表及实验要求", model=model, today=FIRST, strategy="direct").execute(gated)
+    assert out["meta"]["status"] == "completed"
+    assert [r["name"] for r in out["meta"]["calls"]] == ["search_messages", "read_courses", "get_task"]
+    assert len(model.reads) == 2
+    user, assistant, first, second = model.reads[1]
+    assert json.loads(user["content"])["remaining_reads"] == 1
+    assert first["tool_call_id"] != second["tool_call_id"]
+    assert [c["id"] for c in assistant["tool_calls"]] == [first["tool_call_id"], second["tool_call_id"]]
+    assert json.loads(first["content"])["messages"][0]["task_id"] == "ST-101"
+    assert json.loads(second["content"])["events"]
+    assert model.observed[-1][0]["task"]["id"] == "ST-101"
+    history = db.context("x")[1]
+    assert [len(m["tool_calls"]) for m in history if "tool_calls" in m] == [2, 1]
+
+
+@pytest.mark.asyncio
+async def test_parallel_retry_after_restart_keeps_successful_peer(db, monkeypatch):
+    monkeypatch.setattr("pilot.graph.backoff", lambda _: 0)
+    model = BatchReader([action("read_courses", day=DAY), action("get_task", task_id="ST-101")])
+    run = Run(db, "x", "查课程和实验", model=model, today=FIRST, strategy="direct")
+    attempts = []
+
+    def stop_on_retry(state):
+        if state["reports"].get("T1", {}).get("status") == "retry":
+            raise RuntimeError("restart during batch")
+        return Run.gate(run, state)
+
+    monkeypatch.setattr(run, "gate", stop_on_retry)
+    async with connect(db) as call:
+        async def flaky(name, args):
+            attempts.append(name)
+            if name == "read_courses" and attempts.count(name) == 1:
+                raise TimeoutError()
+            return await call(name, args)
+        flaky.schemas = call.schemas
+        with pytest.raises(RuntimeError, match="restart during batch"):
+            await run.execute(flaky)
+        reopened = Store(db.path)
+        assert reopened.rows("SELECT used FROM read_budgets") == [{"used": 2}]
+        row, = reopened.open_runs()
+        out = await Run.reopen(reopened, row, model=model).execute(flaky)
+    assert attempts == ["read_courses", "get_task", "read_courses"]
+    assert out["meta"]["status"] == "completed" and out["meta"]["tasks"][0]["read_count"] == 3
+    assert len(model.reads) == 1
+    assert model.observed[-1][0]["task"]["id"] == "ST-101"
+    assert model.observed[-1][0]["events"]
+    history = db.context("x")[1]
+    assert [c["function"]["name"] for c in history[1]["tool_calls"]] == ["read_courses", "get_task"]
+    assert len([m for m in history if m["role"] == "tool"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_parallel_timeout_keeps_other_results_without_proposing_a_change(db, monkeypatch):
+    monkeypatch.setattr("pilot.graph.backoff", lambda _: 0)
+    model = BatchReader([action("get_task", task_id="ST-101"), action("read_courses", day=DAY)])
+    async with connect(db) as call:
+        async def timeout(name, args):
+            if name == "read_courses":
+                raise TimeoutError()
+            return await call(name, args)
+        timeout.schemas = call.schemas
+        out = await Run(db, "x", "查询实验和课程", model=model, today=FIRST, strategy="direct").execute(timeout)
+    assert out["meta"]["status"] == "failed" and "proposal" not in out["meta"]
+    assert "ST-101" in out["reply"] and "不可用" in out["reply"]
+    assert [r["name"] for r in out["meta"]["calls"]] == ["get_task", "read_courses", "read_courses"]
+    assert len([m for m in db.context("x")[1] if m["role"] == "tool"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_parallel_detail_lookups_retain_all_distinct_ids(db):
+    ids = ["ST-101", "ST-102", "ST-103"]
+    model = BatchReader([action("get_task", task_id=key) for key in ids])
+    out = await Run(db, "x", "查三项学习任务", model=model, today=FIRST, strategy="direct").execute()
+    assert out["meta"]["status"] == "completed"
+    assert [row["id"] for row in model.observed[-1][0]["tasks"]] == ids
+    assert len(model.reads) == 1 and len(out["meta"]["calls"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_rejects_unauthorized_tool_before_dispatch(db):
+    model = BatchReader([action("read_courses", day=DAY), action("read_work", day=DAY)])
+    out = await Run(db, "x", "查学习安排", model=model, today=FIRST, strategy="direct").execute()
+    assert out["meta"]["status"] == "failed" and out["meta"]["calls"] == []
+    assert not any(m["role"] == "tool" for m in db.context("x")[1])
+
+
+@pytest.mark.asyncio
+async def test_parallel_overflow_reports_only_executed_reads(db):
+    model = BatchReader([action("read_courses", day=DAY)],
+                        [action("get_task", task_id=f"ST-10{i}") for i in (1, 2, 3)])
+    out = await Run(db, "x", "课程和学习任务", model=model, today=FIRST, strategy="direct").execute()
+    assert out["meta"]["status"] == "failed" and "proposal" not in out["meta"]
+    assert "部分查询未执行" in out["reply"] and "ST-101" in out["reply"] and "ST-102" in out["reply"]
+    assert len(out["meta"]["calls"]) == 3
+    assert [len(m["tool_calls"]) for m in db.context("x")[1] if "tool_calls" in m] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_parallel_notice_selection_preserves_calendar_across_pause(db):
+    model = BatchReader([action("read_work", day=DAY),
+                         action("read_meeting_notices", day="2026-11-02")], role="work")
+    pause = await Run(db, "x", "查工作和组会", model=model, today=FIRST, strategy="direct").execute()
+    choice = pause["meta"]["waiting"]["choices"][1]
+    row, = db.open_runs()
+    out = await Run.reopen(db, row, model=model).execute(choice=choice["id"])
+    assert out["meta"]["status"] == "completed" and len(model.reads) == 1
+    assert model.observed[-1][0]["meeting"] == choice
+    assert {e["day"] for e in model.observed[-1][0]["events"]} == {DAY}
+
+
 @pytest.mark.asyncio
 async def test_direct_observes_day_then_delegates_parallel_workers(db):
     tomorrow = "2026-11-02"
@@ -203,7 +349,8 @@ async def test_combined_calendar_and_invitation_reach_coordination(db):
     class WorkReader(Delegate):
         request_read = Model.request_read
 
-        async def _invoke(self, prompt, messages, tools):
+        async def _invoke(self, prompt, messages, tools, *, parallel):
+            assert parallel
             assert "基准日 None" not in prompt and "today" in prompt
             names = {t["function"]["name"] for t in tools}
             if names == set(ROLE_TOOLS["study"]):

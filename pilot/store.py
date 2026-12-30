@@ -125,13 +125,21 @@ class Store:
         with self.tx(write=False) as q:
             return [dict(row) for row in q(sql, args).fetchall()]
 
-    def reserve_read(self, run_id, task_id, limit):
-        # Reserve before MCP. Even a crash before the next checkpoint consumes this slot.
+    def reserve_reads(self, run_id, task_id, limit, requested):
+        """Claim consecutive slots under one row lock, including attempts lost before checkpoint."""
+        if requested < 1:
+            return range(0)
         with self.tx() as q:
             row = q("""INSERT INTO read_budgets(run_id,task_id,used) VALUES(?,?,1)
                        ON CONFLICT(run_id,task_id) DO UPDATE SET used=read_budgets.used+1
                        WHERE read_budgets.used < ? RETURNING used""", (run_id, task_id, limit)).fetchone()
-            return row["used"] if row else None
+            if not row:
+                return range(0)
+            first = row["used"]
+            last = min(limit, first + requested - 1)
+            if last > first:
+                q("UPDATE read_budgets SET used=? WHERE run_id=? AND task_id=?", (last, run_id, task_id))
+            return range(first, last + 1)
 
     def save_preference(self, body, embedding=None, *, replace=None):
         """Serialize short writes and compare the original text again after model review."""

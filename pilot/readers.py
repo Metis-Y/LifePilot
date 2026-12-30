@@ -1,4 +1,5 @@
 """Restricted read decisions and offline examples, separate from the DAG scheduler."""
+import json
 import re
 from datetime import date, timedelta
 
@@ -61,6 +62,34 @@ def authorize(task, day, name, args, *, fixed_day=True):
     return dict(args, domain=task["agent"]) if name in SHARED else args
 
 
+def prepare_reads(job, decisions, prior):
+    """Validate the entire turn before reserving any slots. Keep the model's order."""
+    task, day = job["task"], job["day"]
+
+    def checked(name, args):
+        return authorize(task, day, name, args, fixed_day=not job.get("autonomous"))
+
+    seen = []
+    for step in prior:
+        fn = step["call"]["function"]
+        seen.append((fn["name"], checked(fn["name"], json.loads(fn["arguments"]))))
+    if not decisions:
+        raise ReadValidationError("无有效工具调用")
+    batch = []
+    for call in decisions if isinstance(decisions, list) else [decisions]:
+        if not isinstance(call, dict) or not isinstance(call.get("id"), str) or not call["id"].strip():
+            raise ReadValidationError("无有效工具调用")
+        name, args = call.get("name"), call.get("args")
+        actual = checked(name, args)
+        if (name, actual) in seen:
+            continue
+        seen.append((name, actual))
+        batch.append(dict(id=call["id"], name=name, args=args, actual=actual))
+    if task.get("tool") and len(batch) > 1:
+        raise ReadValidationError("定向任务仅允许一次查询")
+    return batch
+
+
 def absorb(report, name, payload, question):
     domain, day = report["domain"], report["day"]
     if name in SHARED:
@@ -70,9 +99,16 @@ def absorb(report, name, payload, question):
         if not isinstance(rows, list) or any(row["domain"] != domain for row in rows):
             raise ValueError("返回事项不属于当前角色")
         if key == "task":
+            # Keep the original field for planned references. Multiple details also form a list.
+            previous = report.get("task")
             report["task"] = value
-        else:
-            unique = {row["id"]: row for row in report.get(key, []) + value}
+            if previous:
+                rows = [previous, *rows]
+                key = "tasks"
+        if key != "task":
+            unique = {row["id"]: row for row in report.get(key, [])}
+            for row in rows:
+                unique[row["id"]] = {**unique.get(row["id"], {}), **row}
             report[key] = list(unique.values())
         if payload.get("truncated"):
             report["truncated"] = True
@@ -95,7 +131,8 @@ def describe_items(report, question):
     for msg in report.get("messages", []):
         lines.append(f"{msg['sent_at']} · {msg['channel']} · {msg['sender']} · {msg['subject']}\n{msg['body']}")
     for t in report.get("tasks", []):
-        lines.append(f"{t['id']} · {describe_task(t)}")
+        if t["id"] != (report.get("task") or {}).get("id"):
+            lines.append(f"{t['id']} · {describe_task(t)}")
     if "task" in report:
         t = report["task"]
         if not t:

@@ -73,7 +73,8 @@ async def test_deepseek_tool_and_json_requests(monkeypatch):
         message = {"role": "assistant", "content": '{"text":"ok"}'}
         if "tools" in body:
             message.update(content=None, tool_calls=[dict(
-                id="c1", type="function", function=dict(name="read_courses", arguments="{}"))])
+                id=f"c{i}", type="function", function=dict(name=tool["function"]["name"], arguments="{}"))
+                for i, tool in enumerate(body["tools"])])
         return httpx.Response(200, json={
             "id": "sample", "object": "chat.completion", "model": "deepseek-flash", "created": 0,
             "choices": [{"index": 0, "finish_reason": "stop", "message": message}]})
@@ -82,10 +83,14 @@ async def test_deepseek_tool_and_json_requests(monkeypatch):
         model = Model(http_client=client)
         tool = {"type": "function", "function": {"name": "read_courses", "parameters": {"type": "object"}}}
         await model.request_read([{"role": "user", "content": "查课表"}], tool, "2026-12-29", "学习")
+        tasks = {"type": "function", "function": {"name": "list_tasks", "parameters": {"type": "object"}}}
+        calls = await model.request_read([{"role": "user", "content": "查课表和待办"}], [tool, tasks], None, "学习")
+        assert [c["name"] for c in calls] == ["read_courses", "list_tasks"]
         assert (await model.ask(Report, "汇总", {})).text == "ok"
-    read, summary = requests
+    read, batch, summary = requests
     assert all(req["thinking"] == {"type": "disabled"} for req in requests)
     assert read["parallel_tool_calls"] is False and "response_format" not in read
+    assert batch["parallel_tool_calls"] is True and "response_format" not in batch
     assert summary["response_format"] == {"type": "json_object"} and "tools" not in summary
 
 

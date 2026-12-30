@@ -20,7 +20,7 @@ from .model import Answer, CLOCK, DOMAINS, Model, PreferenceDecision, Preference
 from .orchestration import STRATEGIES
 from .planning import (COORDINATION_LABEL, NOTICE_TOOL, PlanTask, canonical_agent,
                        exchanges, meeting_plan, task_job)
-from .readers import MAX_READS, ReadValidationError, absorb, allowed_tools, authorize, demo_request, demo_step
+from .readers import MAX_READS, ReadValidationError, absorb, allowed_tools, demo_request, demo_step, prepare_reads
 from .retry import MAX_ATTEMPTS, backoff, transient
 from .store import dump, uid
 from .tools import READ_TOOLS, connect
@@ -404,9 +404,8 @@ class Run:
 
     async def choose_read(self, job, previous):
         task, day = job["task"], job["day"]
-        prior = exchanges(previous)
         if previous.get("pending_read"):
-            # Retry an already validated MCP call, not the model decision.
+            # Single-read checkpoints from before batch support.
             return previous["pending_read"]
         if not self.model.name:
             decision = demo_step(task, day, self.question, previous, job.get("todo"), job["inputs"])
@@ -417,85 +416,137 @@ class Run:
         content = self.question
         if job.get("autonomous"):
             content = dump(dict(today=self.today.isoformat(), goal=task["goal"],
-                                inputs=job["inputs"], todo=job.get("todo")))
+                                inputs=job["inputs"], todo=job.get("todo"),
+                                remaining_reads=MAX_READS - len(previous.get("reads", []))))
             day = None
         elif task.get("goal") or job.get("inputs") or job.get("todo"):
             content = dump(dict(question=self.question, goal=task.get("goal"), inputs=job.get("inputs"),
                                 todo=job.get("todo")))
-        messages = [{"role": "user", "content": content}]
-        for item in prior:
-            self.append_tools([item], messages)
+        messages = self.with_receipts([previous], messages=[{"role": "user", "content": content}])
         tools = [self.call.schemas[name] for name in allowed_tools(task)]
         return await self.model.request_read(messages, tools[0] if len(tools) == 1 else tools, day,
                                              LABELS[task["agent"]])
 
     async def read_step(self, job, report):
-        """One decision and at most one MCP call per checkpointed worker step."""
-        task, day, previous = job["task"], job["day"], job["previous"]
-        key, domain = task["id"], task["agent"]
-        node = f"{LABELS[domain]} Agent · {key}"
-        steps = list(exchanges(previous))
-        attempts = list(previous.get("reads", []))
+        """Checkpoint a batch as a unit, retaining successful peers across retries."""
+        task, previous = job["task"], job["previous"]
+        node = f"{LABELS[task['agent']]} Agent · {task['id']}"
         report = {
-            **previous, **report, "events": previous.get("events", []), "day": previous.get("day", day),
-            "exchanges": steps, "reads": attempts}
-        pending = None
+            **previous, **report, "events": previous.get("events", []),
+            "day": previous.get("day", job["day"]), "exchanges": list(exchanges(previous)),
+            "reads": list(previous.get("reads", []))}
+        wave = report.pop("pending_wave", job["wave"])
+        report.pop("pending_read", None)
+        batch = report.pop("pending_batch", None)
         try:
-            decision = await self.choose_read(job, previous)
-            if decision is None and steps:
-                report["attempt"] = previous["attempt"]
-                return report
-            if not decision or not isinstance(decision.get("id"), str) or not decision["id"].strip():
-                raise ReadValidationError("无有效工具调用")
-            name, args = decision.get("name"), decision.get("args")
-            actual = authorize(task, day, name, args, fixed_day=not job.get("autonomous"))
-            fn = {"name": name, "arguments": dump(args)}
-            if any(s["call"]["function"]["name"] == name and
-                   json.loads(s["call"]["function"]["arguments"]) == args for s in steps):
-                self.log(node, "相同查询已有结果，停止重复读取")
-                report["attempt"] = previous["attempt"]
-                return report
-            count = await asyncio.to_thread(self.store.reserve_read, self.run_id, key, MAX_READS)
-            if count is None:
-                report.update(status="failed", reason="已用完本任务的查询次数")
-                return report
-            pending = dict(wave=previous.get("pending_wave", job["wave"]),
-                           call={"id": decision["id"], "type": "function", "function": fn})
-            if "day" in actual and (name != "list_tasks" or not any("day" in a["args"] for a in attempts)):
-                report["day"] = actual["day"]
-            suffix = f" · {actual['day']}" if "day" in actual else ""
-            self.log(node, f"第 {count} 次读取 · {name}{suffix}")
-            attempts.append(dict(wave=job["wave"], name=name, args=args))
-            payload = await self.call(name, actual)
-            if name == NOTICE_TOOL:
-                choices = invitations(payload)
-                if not choices:
-                    report.update(status="failed", reason="没有找到组会通知")
-                elif len(choices) > 1:
-                    report.update(status="waiting", choices=choices)
-                else:
-                    report["meeting"] = choices[0]
-                self.log(node, f"找到 {len(choices)} 场组会")
+            if batch:
+                batch = [dict(item) for item in batch]
             else:
-                absorb(report, name, payload, self.question)
-                self.log(node, "已取得查询结果")
-                if not task.get("tool") and count < MAX_READS:
-                    report["status"] = "continue"
-            steps.append(dict(pending, content=dump(payload)))
-            report.pop("pending_read", None)
-            report.pop("pending_wave", None)
+                decisions = await self.choose_read(job, previous)
+                if decisions is None and report["exchanges"]:
+                    report["attempt"] = previous["attempt"]
+                    return report
+                batch = prepare_reads(job, decisions, report["exchanges"])
+                if not batch:
+                    self.log(node, "相同查询已有结果，停止重复读取")
+                    report["attempt"] = previous["attempt"]
+                    return report
+            remaining = await self.execute_reads(job, report, batch, node)
         except Exception as exc:
-            retry = transient(exc) and report["attempt"] < MAX_ATTEMPTS and len(attempts) < MAX_READS
-            detail = str(exc) if isinstance(exc, ReadValidationError) else type(exc).__name__
-            self.log(node, ("稍后重试" if retry else "停止读取") + f"（{detail}）")
+            retry = transient(exc) and report["attempt"] < MAX_ATTEMPTS
+            self.log_read_error(node, exc, retry, report)
             report["status"] = "retry" if retry else "failed"
-            if pending and retry:
-                report.update(pending_read=decision, pending_wave=pending["wave"])
-            elif pending:
-                steps.append(dict(pending, content=dump({"error": "来源不可用"})))
-            if isinstance(exc, PermissionError) or getattr(exc, "status_code", None) in (401, 403):
-                report["reason"] = "权限不足，请检查密钥或授权"
+            if retry and batch:
+                report.update(pending_batch=batch, pending_wave=wave)
+            return report
+
+        if any("payload" not in item and "error" not in item for item in batch):
+            report.update(status="retry", pending_batch=batch, pending_wave=wave)
+            return report
+        self.merge_reads(batch, report, wave, node)
+        if report["status"] == "success" and not task.get("tool") and remaining and "meeting" not in report:
+            report["status"] = "continue"
         return report
+
+    def log_read_error(self, node, exc, retry, report):
+        detail = str(exc) if isinstance(exc, ReadValidationError) else type(exc).__name__
+        self.log(node, ("稍后重试" if retry else "停止读取") + f"（{detail}）")
+        if isinstance(exc, PermissionError) or getattr(exc, "status_code", None) in (401, 403):
+            report["reason"] = "权限不足，请检查密钥或授权"
+
+    async def execute_reads(self, job, report, batch, node):
+        """Reserve before dispatch. Only unfinished calls consume another slot on retry."""
+        pending = [item for item in batch if "payload" not in item and "error" not in item]
+        slots = await asyncio.to_thread(self.store.reserve_reads, self.run_id, job["task"]["id"],
+                                        MAX_READS, len(pending))
+        remaining = MAX_READS - slots[-1] if slots else 0
+        if len(pending) > len(slots):
+            report.update(status="failed", reason="已用完本任务的查询次数，部分查询未执行")
+            self.log(node, report["reason"])
+            for item in pending[len(slots):]:
+                item["error"] = report["reason"]
+                item["skipped"] = True
+            pending = pending[:len(slots)]
+        for count, item in zip(slots, pending, strict=True):
+            args, name = item["args"], item["name"]
+            suffix = f" · {args['day']}" if "day" in args else ""
+            self.log(node, f"第 {count} 次读取 · {name}{suffix}")
+            report["reads"].append(dict(wave=job["wave"], name=name, args=args))
+
+        results = await asyncio.gather(*(self.call(i["name"], i["actual"]) for i in pending),
+                                       return_exceptions=True)
+        retries = remaining
+        for item, result in zip(pending, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, Exception):
+                retry = retries > 0 and transient(result) and report["attempt"] < MAX_ATTEMPTS
+                self.log_read_error(node, result, retry, report)
+                if retry:
+                    retries -= 1
+                else:
+                    item["error"] = "来源不可用"
+            else:
+                item["payload"] = result
+        return remaining
+
+    def merge_reads(self, batch, report, wave, node):
+        """Fold results in request order, keeping one native receipt for each logical call."""
+        choices = {}
+        for item in batch:
+            if item.get("skipped"):
+                continue
+            name, args = item["name"], item["args"]
+            payload = item.get("payload")
+            if name in READ_TOOLS.values():
+                report["day"] = args["day"]
+            if "error" not in item:
+                try:
+                    if name == NOTICE_TOOL:
+                        choices.update((m["id"], m) for m in invitations(payload))
+                    else:
+                        absorb(report, name, payload, self.question)
+                    self.log(node, f"已取得查询结果 · {name}")
+                except Exception as exc:
+                    self.log_read_error(node, exc, False, report)
+                    item["error"] = "来源不可用"
+            if "error" in item:
+                report["status"] = "failed"
+                payload = {"error": item["error"]}
+            call = dict(id=item["id"], type="function", function=dict(name=name, arguments=dump(args)))
+            report["exchanges"].append(dict(wave=wave, call=call, content=dump(payload)))
+
+        if not any(r["name"] in READ_TOOLS.values() for r in report["reads"]):
+            report["day"] = next((r["args"]["day"] for r in report["reads"] if "day" in r["args"]),
+                                 report["day"])
+        if report["status"] != "failed" and any(i["name"] == NOTICE_TOOL for i in batch):
+            self.log(node, f"找到 {len(choices)} 场组会")
+            if not choices:
+                report.update(status="failed", reason="没有找到组会通知")
+            elif len(choices) > 1:
+                report.update(status="waiting", choices=list(choices.values()))
+            else:
+                report["meeting"] = next(iter(choices.values()))
 
     def append_tools(self, reports, messages=None):
         # Join the parallel calls before mutating the shared array, never interleave a
@@ -517,9 +568,9 @@ class Run:
             messages.append({"role": "assistant", "content": "", "tool_calls": calls})
             messages.extend(results)
 
-    def with_receipts(self, reports):
+    def with_receipts(self, reports, *, messages=None):
         """Build a private conversation per worker. Never mutate a sibling's prompt."""
-        messages = list(self.messages)
+        messages = list(self.messages if messages is None else messages)
         steps = [step for r in reports for step in exchanges(r)]
         for wave in sorted({s["wave"] for s in steps}):
             self.append_tools([s for s in steps if s["wave"] == wave], messages)
