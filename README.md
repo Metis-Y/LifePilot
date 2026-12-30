@@ -1,6 +1,8 @@
-# LifePilot · 多 Agent 生活与工作协调助手
+# LifePilot · 面向学生的多 Agent 个人事务助手
 
-这是一个单人本地项目。用同一套界面查看课程、工作和个人日程，在并行检索后生成改期建议。默认使用模拟数据。模型、PostgreSQL 和 Redis 可分开配置，真实飞书未连接。
+LifePilot 面向学生的学习、工作与生活，围绕**事务协调、智能提醒和个性化建议**设计。它要帮助用户弄清有哪些事要做、有限的时间先用在哪里，以及哪些事需要及时跟进。详见[业务需求与验收场景](docs/01-业务需求与验收.md)。
+
+**当前原型**支持按天查询课表、工作与个人日程，结合偏好核对冲突，并在用户确认后修改模拟会议。跨天待办、邮件跟进和主动提醒仍在[后续计划](docs/04-开发计划与评测指标.md)中。项目在本地运行，使用模拟数据，真实飞书未连接。
 
 ## 开始使用
 
@@ -13,7 +15,7 @@
 
 打开 [本地页面](http://127.0.0.1:8000)。用 Ctrl+C 结束本地服务。后端启动时会建立项目表并在空库中初始化 30 天样例数据。配置文件变化后需要重启。
 
-新环境使用 Python 3.11 以上、Node.js 和 npm。仓库中的前端产物可以直接使用，修改 Vue 逻辑后再执行构建。
+新环境使用 Python 3.11 以上。仓库包含已构建的前端，直接运行 FastAPI 即可。开发前端时需安装 Node.js 20.19+（20 系列）或 22.12 以上版本以及 npm。
 
 ```powershell
 python -m venv .venv
@@ -22,19 +24,30 @@ npm.cmd ci
 npm.cmd run build
 ```
 
+## 前端开发
+
+前端使用 Vue 3、Vite 和 JavaScript。保持 FastAPI 运行，在项目根目录另开终端执行 `npm.cmd run dev`，打开 Vite 输出的本地地址。开发服务器将 `/api` 代理到 `http://127.0.0.1:8000`，支持组件热更新。
+
+页面入口是 [App.vue](web/src/App.vue)。聊天、日历和长期记忆页面位于 `web/src/views/`，可复用组件位于 `web/src/components/`。会话状态由 `web/src/composables/useChat.js` 管理，接口和 SSE 解析在 `web/src/api.js`，公共样式在 `web/assets/style.css`。
+
+修改组件后执行 `npm.cmd run build`，将 `web/src/main.js` 打包为 FastAPI 使用的 `web/assets/app.js`。请勿直接编辑打包产物。
+
 ## 观察动态路由
 
 | 可试的问题 | 参与角色 | 观察点 |
 | --- | --- | --- |
 | 明天有什么课 | 学习 | 工具只调用 read_courses |
 | 列出明天的课程和会议 | 学习、工作 | 两个节点同时读数据，只汇总一次 |
-| 帮我协调明天的安排 | 工作、学习、生活、日程 | 前三者并行，最后由日程 Agent 判断，用户确认后才写入 |
+| 帮我协调明天的安排 | 工作、学习、生活、协调 | 前三者并行，最后由 Coordination Agent 判断，用户确认后才写入 |
+| 今天和明天分别上什么课 | 学习 | 同一角色按不同日期执行两次，各自保留结果 |
+| 今天通知里的组会和那天的课、实习会议冲突吗 | 工作、学习、工作、协调 | 先读模拟通知卡片，按组会实际日期并行查课和会议，再核对冲突 |
 
 用首页「协调日程」可以直接跳到含预设时间冲突的日期。右侧「执行轨迹」展示开始和结束时间、工具及召回记录。换个时间会替换旧建议，确认和取消都只生效一次。查询与确认使用独立的 MCP 工具集。
 
-- [编排源码](pilot/graph.py) 中的 `Route` 决定本轮查询范围，`add_conditional_edges` 把列表中的角色放到同一个执行步。执行步结束后，`merge` 只运行一次。
+- [调度器](pilot/dag.py) 校验任务图，[执行图](pilot/graph.py) 分批派发就绪任务。执行轨迹显示依赖、状态和尝试次数。日期不明确时可从模拟组会中选择，再按原计划继续。
+- 演示暂停与恢复时，选择样例库第二天作为通知发布日。输入「YYYY-MM-DD 通知里的组会和那天的课、实习会议冲突吗」，把日期换成实际值。刷新后仍能选择组会。中断的请求可从首页继续或结束。
 - 无模型时仅用有限关键词和固定案例回放。启用模型后，路由、领域理解和时间判断走用户指定的聊天接口。在线流程没有确定性排程算法，建议可能有误，确认前请检查。
-- 首版支持单天请求，每次至多改一个可编辑会议的时间。定时提醒和后台监听仍在后续计划中。
+- 一次请求可组合不同日期的查询，最多 8 个任务。每次至多提出一个同日改期建议，用户确认后才写入。MQ 定时提醒与 MCP 新消息提醒见[提醒功能备忘](docs/04-开发计划与评测指标.md#提醒功能备忘)，两项均未启用。
 
 ## 配置
 
@@ -51,7 +64,7 @@ npm.cmd run build
 
 评审和向量服务留空地址时沿用聊天服务地址。只有地址相同才会复用主密钥。切换到其他地址时请分别设置密钥。
 
-全部聊天请求发送 `{"thinking":{"type":"disabled"}}`，包括数据生成和评审。此格式参照 [DeepSeek 思考模式文档](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。接入其他兼容网关时需确认网关支持此参数。向量请求走独立的 embeddings 接口。
+聊天、摘要、数据生成和评审都按各自网关请求关闭思考。[DeepSeek](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/) 使用 `{"thinking":{"type":"disabled"}}`，[硅基流动](https://docs.siliconflow.cn/docs/api/chat-completions-post) 使用 `{"enable_thinking":false}`。其他网关沿用 DeepSeek 格式，需确认兼容性。向量请求走独立的 embeddings 接口。
 
 ## 生成数据和评测
 
@@ -60,14 +73,14 @@ npm.cmd run build
 .\.venv\Scripts\python.exe -m pilot.evaluate
 ```
 
-离线报告位于 `runtime/eval-demo.json`。100 条固定用例用于程序回归，结果不代表模型效果。只在选定服务并接受用量后运行下面的命令。
+离线报告位于 `runtime/eval-demo.json`。112 条固定用例用于程序回归，结果不代表模型效果。只在选定服务并接受用量后运行下面的命令。
 
 ```powershell
 .\.venv\Scripts\python.exe -m pilot.generate --enrich
 .\.venv\Scripts\python.exe -m pilot.evaluate --model --limit 1
 ```
 
-第一条调用模型分批改写 200 条模拟通知，全部通过结构和会议名称校验后统一写回。第二条在独立临时库中运行一条用例，报告写入 `runtime/eval-model-1.json`。省略 `--limit 1` 将运行全部 100 条，写入 `runtime/eval-model.json`。一次用例可能涉及多个 Agent 调用。
+第一条调用模型分批改写 200 条模拟通知，全部通过结构和会议名称校验后统一写回。第二条在独立临时库中运行一条用例，报告写入 `runtime/eval-model-1.json`。省略 `--limit 1` 将运行全部 112 条，写入 `runtime/eval-model.json`。一次用例可能涉及多个 Agent 调用。
 
 四项指标为任务成功率、记忆 Recall@4、工具调用准确率及平均聊天 Token 消耗。服务未返回用量或测试范围内没有记忆用例时，对应指标记为空。额外指定 `--judge` 会按用例把模拟日程、问题和回答交给独立模型复核，评语与评审用量单独记录。
 
@@ -75,4 +88,4 @@ npm.cmd run build
 
 ## 项目文档
 
-[需求与验收](docs/01-requirements.md) · [动态路由与并行编排](docs/02-architecture.md) · [数据库设计](docs/03-database.md) · [开发计划与指标口径](docs/04-roadmap.md)
+[需求与验收](docs/01-业务需求与验收.md) · [动态路由与并行编排](docs/02-系统架构与智能体协作.md) · [数据库设计](docs/03-数据库设计.md) · [开发计划与指标口径](docs/04-开发计划与评测指标.md) · [DAG 调度器](docs/05-任务依赖与调度.md) · [简历与面试](docs/06-简历与面试.md)
