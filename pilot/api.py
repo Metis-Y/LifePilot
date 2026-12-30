@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .checkpoints import checkpoints
 from .config import ROOT, chat_ready, configured_store, load_settings
 from .graph import Run
 from .store import uid, dump, preference_key
@@ -25,6 +26,10 @@ class Chat(BaseModel):
 
 class Decision(BaseModel):
     decision: Literal["accept", "cancel"]
+
+
+class Resume(BaseModel):
+    choice: str | None = Field(default=None, max_length=80)
 
 
 class Memory(BaseModel):
@@ -51,7 +56,9 @@ def create_app(database=None):
         day = (today + timedelta(days=1)).isoformat()
         sample = store.rows("""SELECT day FROM events WHERE domain='work' AND version=0 AND start_at='15:00'
                              AND day>=? ORDER BY day LIMIT 1""", (day,))
-        return dict(today=today.isoformat(), sample=sample[0]["day"] if sample else None,
+        runs = [{k: row[k] for k in ("id", "thread_id", "question", "status", "waiting")}
+                for row in store.open_runs() if row["thread_id"] not in busy]
+        return dict(today=today.isoformat(), sample=sample[0]["day"] if sample else None, runs=runs,
                     database="PostgreSQL" if store.dsn else "SQLite", cache_configured=store.cache is not None,
                     mode="model" if chat_ready() else "demo", threads=store.threads())
 
@@ -80,19 +87,58 @@ def create_app(database=None):
         thread = chat.thread or uid()
         if not chat.question.strip():
             raise HTTPException(422, "请输入问题")
+        if await asyncio.to_thread(request.app.state.store.open_runs, thread):
+            raise HTTPException(409, "请先继续或结束本会话上一个任务")
+        return stream_run(request.app.state.store, thread, chat.question.strip())
+
+    async def find_open(store, run_id):
+        rows = await asyncio.to_thread(store.open_runs)
+        row = next((r for r in rows if r["id"] == run_id), None)
+        if not row:
+            raise HTTPException(404, "任务已结束或不存在")
+        if row["thread_id"] in busy:
+            raise HTTPException(409, "当前会话仍在执行")
+        return row
+
+    @app.post("/api/runs/{run_id}/resume")
+    async def resume(run_id: str, action: Resume, request: Request):
+        store = request.app.state.store
+        row = await find_open(store, run_id)
+        if row["waiting"] and action.choice not in {m["id"] for m in row["waiting"]["choices"]}:
+            raise HTTPException(422, "请选择通知中的组会")
+        return stream_run(store, row["thread_id"], row["question"], row, action.choice)
+
+    @app.post("/api/runs/{run_id}/cancel")
+    async def cancel(run_id: str, request: Request):
+        store = request.app.state.store
+        row = await find_open(store, run_id)
+        busy.add(row["thread_id"])
+        try:
+            await asyncio.to_thread(store.set_run_status, run_id, "cancelled")
+            async with checkpoints(store) as saver:
+                await saver.adelete_thread(run_id)
+            return {"status": "cancelled"}
+        finally:
+            busy.discard(row["thread_id"])
+
+    def stream_run(store, thread, question, row=None, choice=None):
         if thread in busy:
             raise HTTPException(409, "当前会话仍在执行")
         busy.add(thread)
-        store = request.app.state.store
 
         async def stream():
             queue = asyncio.Queue()
 
+            def emit(event):
+                queue.put_nowait(("trace", event))
+
             async def worker():
                 try:
-                    run = await asyncio.to_thread(Run, store, thread, chat.question.strip(),
-                                                  lambda event: queue.put_nowait(("trace", event)))
-                    result = await run.execute()
+                    if row:
+                        run = await asyncio.to_thread(Run.reopen, store, row, emit)
+                    else:
+                        run = await asyncio.to_thread(Run, store, thread, question, emit)
+                    result = await run.execute(choice=choice)
                     queue.put_nowait(("result", result))
                 except Exception as error:
                     log.error("Run failed (%s)", type(error).__name__)
@@ -106,10 +152,10 @@ def create_app(database=None):
                     if event != "trace":
                         break
             finally:
-                busy.discard(thread)
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+                busy.discard(thread)
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
@@ -119,10 +165,15 @@ def create_app(database=None):
         matches = await asyncio.to_thread(store.rows, "SELECT thread_id FROM proposals WHERE id=?", (pid,))
         if not matches:
             raise HTTPException(404, "没有找到方案")
-        if matches[0]["thread_id"] in busy:
+        thread = matches[0]["thread_id"]
+        if await asyncio.to_thread(store.open_runs, thread) or thread in busy:
             raise HTTPException(409, "正在更新方案")
-        async with connect(store, approval=True) as call:
-            return await call("decide_proposal", {"proposal_id": pid, "accept": decision.decision == "accept"})
+        busy.add(thread)
+        try:
+            async with connect(store, approval=True) as call:
+                return await call("decide_proposal", {"proposal_id": pid, "accept": decision.decision == "accept"})
+        finally:
+            busy.discard(thread)
 
     @app.get("/")
     def index():

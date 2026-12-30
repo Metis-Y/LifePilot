@@ -54,7 +54,7 @@ def test_separate_provider_keys(monkeypatch):
 
 
 def test_name_only_keeps_offline_demo(monkeypatch):
-    monkeypatch.setenv("PILOT_MODEL","dsv4.1f1214")
+    monkeypatch.setenv("PILOT_MODEL","deepseek-flash")
     assert not chat_ready() and not Model().name
     assert not Model(judge=True).name
 

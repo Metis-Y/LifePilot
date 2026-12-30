@@ -37,6 +37,17 @@ PREFERENCES = [
 ]
 
 
+def meeting_notices(first: date, published: date):
+    """Structured cards in the simulated inbox, including ambiguous announcements."""
+    offset = (published - first).days
+    if not 0 <= offset < 29:
+        return []
+    count = 2 if offset % 4 == 1 and offset < 28 else 1
+    return [dict(id=f"notice-{published}-{i}", title=("实验室组会", "课题组组会")[i],
+                 date=(published + timedelta(days=i + 1)).isoformat(), start="14:30", end="15:15")
+            for i in range(count)]
+
+
 def fixtures(first: date):
     events, notices = [], []
     memories = [(f"pref-{i}", "semantic", text) for i, text in enumerate(PREFERENCES)]

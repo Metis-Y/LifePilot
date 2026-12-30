@@ -32,7 +32,7 @@ async def test_query_routes(store):
     assert "分布式系统" in one["reply"]
     two = await task(store, "明天的课程和会议").execute()
     assert {r["name"] for r in two["meta"]["calls"]} == {"read_courses", "read_work"}
-    assert all("日程 Agent" != e["node"] for e in two["meta"]["trace"])
+    assert all("Coordination Agent" != e["node"] for e in two["meta"]["trace"])
     assert (await task(store, "你好").execute())["meta"]["calls"] == []
 
 
@@ -51,6 +51,8 @@ async def test_parallel_barrier_and_one_merge(store):
         response = await run.execute(gated)
     assert len(finished) == 3
     assert [e["detail"] for e in run.trace].count("汇总 3 个来源") == 1
+    assert any(e["node"] == "Coordination Agent" for e in run.trace)
+    assert response["meta"]["tasks"][-1]["agent"] == "coordination"
     assert response["meta"]["proposal"]["start"] == "16:00"
     assert {m["kind"] for m in response["meta"]["memories"]} == {"semantic", "episodic"}
 
@@ -107,9 +109,10 @@ async def test_model_controls_selection_and_time(store):
                 return Route(intent="plan", day=DAY, domains=["work"])
             if schema is Report:
                 return Report(text="已读取")
-            assert schema is Answer and sum(m["role"] == "tool" for m in messages) == 3
+            assert schema is Answer and sum(m["role"] == "tool" for m in messages) == 1
             return Answer(text="试试十七点", change=Shift(event_id=f"work-{DAY}", start="17:00", end="17:45"))
     result = await task(store, "帮我处理一下", model=Stub()).execute()
+    assert result["meta"]["calls"] == [{"name": "read_work", "day": DAY}]
     assert result["meta"]["proposal"]["start"] == "17:00"
     with pytest.raises(ValueError):
         proposal(Shift(event_id=f"am-{DAY}", start="17:00", end="17:45"), store.events(DAY), DAY)

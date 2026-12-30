@@ -1,11 +1,13 @@
 """MCP in-memory transport with scoped reading, preference and approval tools."""
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
+
+from .seed import meeting_notices
 
 READ_TOOLS = {"work": "read_work", "study": "read_courses", "life": "read_personal"}
 
@@ -25,6 +27,13 @@ def server_for(store, approval=False, *, memory=None):
         async def save_memory(content: str, kind: Literal["semantic"] = "semantic") -> dict[str, Any]:
             """保存用户本轮明确表达的长期偏好。content 必须逐字摘录一个偏好，不含其他任务。"""
             return await memory(content)
+
+    @server.tool()
+    async def read_meeting_notices(day: str) -> dict[str, Any]:
+        """Read structured meeting invitations published on this ISO date, including each target date."""
+        first = await asyncio.to_thread(store.rows, "SELECT MIN(day) AS day FROM events")
+        return {"events": [], "meetings": meeting_notices(date.fromisoformat(first[0]["day"]),
+                                                          date.fromisoformat(day))}
 
     @server.tool()
     async def read_work(day: str) -> dict[str, Any]:

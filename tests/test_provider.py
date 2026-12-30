@@ -98,7 +98,7 @@ async def test_chat_protocol_and_batches(monkeypatch, tmp_path):
         assert request.url.host == "mock.invalid"
         assert request.url.path == "/v1/chat/completions"
         data = json.loads(request.content)
-        assert data["model"] == "dsv4.1f1214"
+        assert data["model"] == "deepseek-flash"
         assert data["thinking"] == {"type":"disabled"}
         assert request.headers["authorization"] == "Bearer test"
         messages = data["messages"]
@@ -110,7 +110,7 @@ async def test_chat_protocol_and_batches(monkeypatch, tmp_path):
         if "你负责路由" in prompt:
             assert [t["function"]["name"] for t in data["tools"]] == ["save_memory"]
             assert messages[1:] == [{"role": "user", "content": "帮忙协调明天的安排"}]
-            msg = {"intent":"plan", "day":"2026-11-02", "domains":["work"]}
+            msg = {"intent":"plan", "day":"2026-11-02", "domains":["work","study","life"]}
         elif "逐条" in prompt:
             values = json.loads(messages[1]["content"])
             msg = {"bodies": [v + " 好的。" for v in values]}
@@ -128,7 +128,7 @@ async def test_chat_protocol_and_batches(monkeypatch, tmp_path):
         return completion(msg)
 
     monkeypatch.setenv("PILOT_BASE_URL","https://mock.invalid/v1")
-    monkeypatch.setenv("PILOT_MODEL","dsv4.1f1214")
+    monkeypatch.setenv("PILOT_MODEL","deepseek-flash")
     monkeypatch.setenv("PILOT_API_KEY","test")
     monkeypatch.delenv("PILOT_EMBED_MODEL",raising=False)
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
@@ -236,7 +236,8 @@ async def test_judge_only_on_explicit_request(tmp_path, monkeypatch):
 
     async def respond(request):
         body = json.loads(request.content)
-        seen.append((request.url.host, request.headers["authorization"], body["model"], body["thinking"]))
+        switches = {k:body[k] for k in ("thinking", "enable_thinking") if k in body}
+        seen.append((request.url.host, request.headers["authorization"], body["model"], switches))
         return httpx.Response(200, json={
             "id":"review-test", "object":"chat.completion", "model":"review", "created":0,
             "choices":[{"index":0,"finish_reason":"stop","message":{
@@ -247,7 +248,7 @@ async def test_judge_only_on_explicit_request(tmp_path, monkeypatch):
     monkeypatch.setenv("PILOT_BASE_URL", "https://chat.invalid/v1")
     monkeypatch.setenv("PILOT_API_KEY", "main-key")
     monkeypatch.setenv("PILOT_EVAL_MODEL", "review")
-    monkeypatch.setenv("PILOT_EVAL_BASE_URL", "https://judge.invalid/v1")
+    monkeypatch.setenv("PILOT_EVAL_BASE_URL", "https://api.siliconflow.cn/v1")
     monkeypatch.setenv("PILOT_EVAL_API_KEY", "review-key")
     store = Store(tmp_path / "review.sqlite", first=BASE)
     case = next(cases())
@@ -258,4 +259,4 @@ async def test_judge_only_on_explicit_request(tmp_path, monkeypatch):
         reviewed = await evaluate_case(case, store, Model(False), judge)
     assert reviewed.pop("review")["passed"] is True and plain == reviewed
     assert judge.tokens == 30
-    assert seen == [("judge.invalid","Bearer review-key","review",{"type":"disabled"})]
+    assert seen == [("api.siliconflow.cn","Bearer review-key","review",{"enable_thinking":False})]

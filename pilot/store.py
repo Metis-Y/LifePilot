@@ -61,6 +61,11 @@ class Store:
                 """CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,thread_id TEXT REFERENCES threads(id),
                     payload TEXT,status TEXT)""",
                 "CREATE UNIQUE INDEX IF NOT EXISTS one_pending ON proposals(thread_id) WHERE status='pending'",
+                """CREATE TABLE IF NOT EXISTS task_runs(
+                    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, question TEXT NOT NULL,
+                    today TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL, waiting TEXT)""",
+                """CREATE UNIQUE INDEX IF NOT EXISTS one_open_run ON task_runs(thread_id)
+                   WHERE status IN ('running','waiting')""",
             ]:
                 q(statement)
             q("INSERT INTO instance VALUES ('cache_id',?) ON CONFLICT(name) DO NOTHING", (uid(),))
@@ -70,6 +75,9 @@ class Store:
                 q("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,0)", events, many=True)
                 q("INSERT INTO notices VALUES (?,?,?)", notes, many=True)
                 q("INSERT INTO memories VALUES (?,?,?,NULL)", memories, many=True)
+        if dsn:
+            from .checkpoints import setup_postgres
+            setup_postgres(dsn)
         self.context_cache = ContextCache(cache, self.cache_id) if cache is not None else None
 
     @contextmanager
@@ -154,6 +162,27 @@ class Store:
         return self.rows("""SELECT t.id,t.title,MAX(m.id) AS last_id FROM threads t
                           JOIN messages m ON m.thread_id=t.id GROUP BY t.id,t.title ORDER BY last_id DESC""")
 
+    def begin_run(self, run_id, thread, question, today, model):
+        with self.tx() as q:
+            created = q("""INSERT INTO task_runs VALUES(?,?,?,?,?,'running',NULL)
+                           ON CONFLICT DO NOTHING""", (run_id, thread, question, today, model))
+            if not created.rowcount:
+                raise ValueError("会话有未完成的任务，请继续或结束该任务")
+
+    def open_runs(self, thread=None):
+        rows = self.rows("""SELECT * FROM task_runs WHERE status IN ('running','waiting')"""
+                         + (" AND thread_id=?" if thread else ""), (thread,) if thread else ())
+        for row in rows:
+            if row["waiting"]:
+                row["waiting"] = json.loads(row["waiting"])
+        return rows
+
+    def set_run_status(self, run_id, status, waiting=None):
+        with self.tx() as q:
+            return q("""UPDATE task_runs SET status=?,waiting=?
+                        WHERE id=? AND status IN ('running','waiting')""",
+                     (status, dump(waiting) if waiting else None, run_id)).rowcount == 1
+
     def history(self, thread):
         rows = self.rows("SELECT * FROM messages WHERE thread_id=? ORDER BY id", (thread,))
         proposals = {p["id"]: p["status"] for p in self.rows(
@@ -188,8 +217,16 @@ class Store:
 
     def save_turn(self, thread, question, reply, meta, change, summary, cursor, tool_messages=()):
         validate_tool_links(tool_messages)
-        replace_pending = bool(change) or meta.get("route", {}).get("intent") == "plan"
+        # A general analysis plan can be read-only. Only a new proposal replaces an old one.
+        replace_pending = bool(change)
         with self.tx() as q:
+            if meta.get("run_id"):
+                # One commit covers the run, the entire tool exchange and any proposal.
+                changed = q("""UPDATE task_runs SET status=?,waiting=NULL WHERE id=? AND thread_id=?
+                               AND status IN ('running','waiting')""",
+                            (meta["status"], meta["run_id"], thread))
+                if not changed.rowcount:
+                    return False
             created = q("INSERT INTO threads(id,title) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
                         (thread, question[:28])).rowcount == 1
             if cursor:
@@ -213,6 +250,7 @@ class Store:
             messages = sorted((context_message(r) for r in rows), key=lambda r: r["id"])
             self.context_cache.append(thread, messages, created=created, cursor=cursor,
                                       summary=summary, replace_pending=replace_pending, pending=change)
+        return True
 
     def decide(self, pid, accept):
         with self.tx() as q:

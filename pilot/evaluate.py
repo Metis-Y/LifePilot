@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -16,6 +17,8 @@ from pydantic import BaseModel, Field
 from .config import chat_ready, load_settings
 from .graph import Run
 from .model import Model
+from .retry import MAX_ATTEMPTS
+from .seed import meeting_notices
 from .store import Store, uid
 from .tools import connect
 
@@ -36,6 +39,40 @@ class Case:
     domains: str
     fault: str = ""
     target: tuple = ()
+    reads: tuple = ()
+    overlap: bool | None = None
+
+
+def flexible_cases():
+    """Independent expectations for realistic requests, not prescribed agent graphs."""
+    def scene(group, text, sources, overlap=None):
+        reads = tuple((role, (BASE + timedelta(days=offset)).isoformat()) for role, offset in sources)
+        return Case(group, reads[-1][1], text, "", reads=reads, overlap=overlap)
+
+    yield scene("multi_day", "我想找同学自习。今天和明天分别上什么课？按日期列出课名和上课时间。",
+                [("study", 0), ("study", 1)])
+    yield scene("multi_day", "明天、后天各有哪些实习会议？发我日期、会议名和开始时间，我要订会议室。",
+                [("work", 1), ("work", 2)])
+    yield scene("multi_day", "今天和后天都约了什么个人活动？分天列出名称和时间。",
+                [("life", 0), ("life", 2)])
+    yield scene("multi_day", "我要调班，帮我按日期整理 2026-09-07 和 2026-09-09 的课表，带上时间。",
+                [("study", 6), ("study", 8)])
+    yield scene("mixed", "把今天的课程、明天的实习会议分别列一下，标注日期和开始时间。",
+                [("study", 0), ("work", 1)])
+    yield scene("mixed", "我得安排通勤，明天的课程和后天的个人安排分别是什么？写上日期和时间。",
+                [("study", 1), ("life", 2)])
+    yield scene("mixed", "先列后天的会议，再列今天的个人活动，给我日期、名称和时间就行。",
+                [("work", 2), ("life", 0)])
+    yield scene("scoped", "明天的实习会议和课有没有冲突？列出当天两边的名称和时间，别改日历。",
+                [("work", 1), ("study", 1)], True)
+    yield scene("scoped", "今天课表跟实习会议有重叠吗？附上课名、会议名和时间。",
+                [("study", 0), ("work", 0)], False)
+    yield scene("scoped", "只看课程和个人安排，后天这两类事情有冲突吗？附各项名称和时间。",
+                [("study", 2), ("life", 2)], False)
+    yield scene("dependent", "今天通知里的组会和那天的课冲突吗？列出组会和课程的日期、名称和时间。",
+                [("notice", 0), ("study", 1)], True)
+    yield scene("dependent", "后天通知里的组会和那天的实习会议有重叠吗？给我两场的日期、名字和时间。",
+                [("notice", 2), ("work", 3)], False)
 
 
 def cases():
@@ -65,6 +102,49 @@ def cases():
     for i in range(10):
         day = (BASE + timedelta(days=i)).isoformat()
         yield Case("long", day, f"查看 {day} 的课程", "study")
+    yield from flexible_cases()
+
+
+def expected_items(store, reads):
+    items = []
+    for role, day in reads:
+        if role == "notice":
+            for m in meeting_notices(BASE, date.fromisoformat(day)):
+                items.append(dict(day=m["date"], title=m["title"], start_at=m["start"], end_at=m["end"]))
+        else:
+            items.extend(store.events(day, role))
+    return items
+
+
+def matches_facts(case, items, text):
+    # Match facts under the right date, even if the assistant reordered the days.
+    periods = {}
+    current = None
+    when = r"\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日|今天|明天|后天"
+    for part in re.split(f"({when})", text):
+        if part in ("今天", "明天", "后天"):
+            current = (BASE + timedelta(days=("今天", "明天", "后天").index(part))).isoformat()
+        elif re.fullmatch(r"(?:\d{4}年)?\d{1,2}月\d{1,2}日", part):
+            values = list(map(int, re.findall(r"\d+", part)))
+            if len(values) in (2, 3):
+                current = f"{values[0] if len(values) == 3 else BASE.year:04}-{values[-2]:02}-{values[-1]:02}"
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", part):
+            current = part
+        else:
+            periods[current] = periods.get(current, "") + "\n" + part
+    for e in items:
+        section = text if case.group == "scoped" else periods.get(e["day"], "")
+        hour, minute = e["start_at"].split(":")
+        start = re.compile(rf"(?<!\d)0?{int(hour)}[:：]{minute}(?!\d)")
+        if not any(e["title"] in line and start.search(line) for line in re.split(r"[\n；;]", section)):
+            return False
+    if case.overlap is not None:
+        negative = re.compile(r"(?:不|无|没有|未|不存在|并无|不会)(?:时间|发生|产生)?(?:冲突|重叠|撞时间)")
+        positive = re.search("冲突|重叠|撞时间", negative.sub("", text))
+        if case.overlap:
+            return bool(positive)
+        return bool(negative.search(text)) and not positive
+    return bool(items)
 
 
 def minutes(s):
@@ -97,8 +177,13 @@ async def evaluate_case(case, store, model, judge=None):
         model.budget = min(model.budget, 2048)
         store.save_turn(thread, "已完成上周的课程复习。" * 190, "已记录。", {}, None, "", 0)
     expected = Counter((TOOLS[d], case.day) for d in case.domains.split())
+    if case.reads:
+        expected = Counter(("read_meeting_notices" if d == "notice" else TOOLS[d], day)
+                           for d, day in case.reads)
+    if case.fault:
+        expected[case.fault, case.day] = MAX_ATTEMPTS
     calls = Counter()
-    events = store.events(case.day)
+    events = expected_items(store, case.reads) if case.reads else store.events(case.day)
     run = Run(store, thread, case.request, model=model, today=BASE)
     async with connect(store, memory=run.remember) as client:
         async def invoke(name, args):
@@ -110,7 +195,10 @@ async def evaluate_case(case, store, model, judge=None):
         result = await run.execute(invoke)
     meta = result["meta"]
     good = meta["route"]["day"] == case.day
-    if case.fault:
+    if case.reads:
+        good = (meta["status"] == "completed" and "proposal" not in meta
+                and expected_items(store, case.reads) == events and matches_facts(case, events, result["reply"]))
+    elif case.fault:
         good &= "不可用" in result["reply"] and "proposal" not in meta
     elif case.group in ("plan", "memory"):
         good &= meta["route"]["intent"] == "plan" and valid_plan(store, case, events, result)
@@ -122,6 +210,8 @@ async def evaluate_case(case, store, model, judge=None):
     row = dict(group=case.group, request=case.request, success=good,
                recall=len(hits)/len(case.target) if case.target else None,
                tools=calls == expected, tokens=meta["tokens"])
+    if case.reads:
+        row.update(reply=result["reply"], requested=case.reads, calls=meta["calls"])
     # Keep optional qualitative review independent of the four deterministic metrics.
     if judge:
         try:
