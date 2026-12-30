@@ -1,0 +1,160 @@
+"""Opt-in paid, stratified first run. Keep one independent record per scenario."""
+import argparse
+import asyncio
+import json
+import logging
+import subprocess
+from collections import defaultdict
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import httpx
+
+from .config import load_settings
+from .evaluate import BASE, Review, cases, evaluate_case, summarize
+from .model import Model, non_thinking_options
+from .store import Store, dump
+from .student_cases import StudentCase, evaluate_student, student_cases
+
+# Zero-based positions inside each group. Freeze these before the first request.
+SELECTION = {
+    "single": (0, 7), "cross": (2, 9), "plan": (7, 12), "memory": (0, 5, 11, 18),
+    "failure": (3,), "long": (5,), "multi_day": (1,), "mixed": (1,),
+    "scoped": (0,), "dependent": (1,),
+}
+
+
+def sample():
+    groups = defaultdict(list)
+    for case in cases():
+        groups[case.group].append(case)
+    fixed = [groups[group][i] for group, indices in SELECTION.items() for i in indices]
+    return fixed + list(student_cases())
+
+
+def save(path, payload):
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf8")
+
+
+def error_name(error):
+    if isinstance(error, BaseExceptionGroup):
+        return ", ".join(error_name(e) for e in error.exceptions)
+    return type(error).__name__
+
+
+def checked_client(model, audit):
+    async def before(req):
+        body = json.loads(req.content)
+        options = non_thinking_options(model.base)
+        if body.get("model") != model.name or any(body.get(k) != v for k, v in options.items()):
+            raise ValueError("模型或关闭思考选项不符，停止发送")
+        audit["sent"] += 1
+
+    async def after(response):
+        await response.aread()
+        usage = response.json().get("usage") if response.is_success else None
+        usage = usage or {}
+        audit["responses"].append(dict(http=response.status_code, tokens=usage.get("total_tokens"),
+                                       reasoning=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens")))
+
+    return httpx.AsyncClient(event_hooks={"request": [before], "response": [after]})
+
+
+async def seed_vectors(root, model):
+    """Embed identical public fixture memories once. Each case owns its own copy."""
+    if not model.embedding:
+        return []
+    store = Store(root / "seeds.db", first=BASE)
+    rows = store.rows("SELECT id,body FROM memories ORDER BY id")
+    vectors = []
+    for i in range(0, len(rows), 32):
+        group = rows[i:i+32]
+        values = await model.embed([r["body"] for r in group])
+        for row, vector in zip(group, values, strict=True):
+            vectors.append((dump(dict(model=model.embedding, v=vector)), row["id"], row["body"]))
+    return vectors
+
+
+async def review_answer(judge, case, evidence):
+    review = await judge.ask(Review,
+        "独立审核学生事务助手的回答。只按用户要求和给定事实判断。检查日期、来源、任务依赖、"
+        "遗漏和虚构。用户没有要求的参考信息不必全部重复。遇到模拟故障时，应说明信息缺失且不修改。"
+        "有确认卡片代表申请变更，仍需用户确认。卡片和正文不能矛盾。简述判断理由，不超过100字。",
+        dict(today=BASE.isoformat(), request=case.request, reference=evidence.get("reference"),
+             reply=evidence.get("reply"), card=evidence.get("proposal")))
+    return review.model_dump()
+
+
+async def run_one(case, store, chat, judge):
+    audit = {"sent": 0, "responses": []}
+    evidence = {}
+    async with checked_client(chat, audit) as client:
+        model = Model(http_client=client)
+        try:
+            execute = evaluate_student if isinstance(case, StudentCase) else evaluate_case
+            row = await execute(case, store, model, evidence=evidence)
+        except Exception as exc:
+            row = dict(group=case.group, request=case.request, success=False, tools=False,
+                       recall=0 if case.target else None, error=error_name(exc))
+    totals = [r["tokens"] for r in audit["responses"]]
+    row.update(tokens=sum(totals) if audit["sent"] == len(totals) and totals and None not in totals else None,
+               evidence=evidence, usage=audit)
+    if judge:
+        checks = {"sent": 0, "responses": []}
+        async with checked_client(judge, checks) as client:
+            try:
+                row["review"] = await review_answer(Model(judge=True, http_client=client), case, evidence)
+            except Exception as exc:
+                row["review"] = {"error": error_name(exc)}
+        row["judge_usage"] = checks
+    return row
+
+
+async def main(review=False):
+    load_settings()
+    logging.getLogger("mcp").setLevel(logging.WARNING)
+    chat = Model()
+    judge = Model(judge=True) if review else None
+    if not chat.name or review and not judge.name:
+        raise SystemExit("请先配置主模型和所需的评审模型。")
+    picked = sample()
+    revision = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    started = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    output = Path("runtime") / ("baseline-" + started)
+    output.mkdir(parents=True, exist_ok=False)
+    settings = dict(revision=revision, started=started, today=BASE.isoformat(), model=chat.name,
+                    embedding=chat.embedding, judge=judge.name if judge else None, thinking=False,
+                    cases=[asdict(c) for c in picked])
+    save(output / "manifest.json", settings)
+    print(output, flush=True)
+    # Separate stores and thread IDs. Never connect to the user's PostgreSQL or Redis.
+    slots = asyncio.Semaphore(3)
+    with TemporaryDirectory(dir=output) as tmp:
+        root = Path(tmp)
+        vectors = await seed_vectors(root, chat)
+
+        async def run(i, case):
+            async with slots:
+                store = Store(root / f"{i}.db", first=BASE)
+                if vectors:
+                    with store.tx() as q:
+                        q("UPDATE memories SET embedding=? WHERE id=? AND body=?", vectors, many=True)
+                row = await run_one(case, store, chat, judge)
+                row["id"] = i
+                save(output / f"case-{i:02}.json", row)
+                print(i, case.group, row.get("error", "recorded"), row["usage"]["sent"], flush=True)
+                return row
+
+        results = await asyncio.gather(*(run(i, c) for i, c in enumerate(picked, 1)))
+    metrics = summarize(results, "model")
+    save(output / "report.json", dict(config=settings, metrics=metrics, cases=results))
+    print(json.dumps(metrics, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", action="store_true", required=True, help="Run 24 paid model scenarios")
+    parser.add_argument("--judge", action="store_true", help="Request independent reviews, one per case")
+    asyncio.run(main(parser.parse_args().judge))

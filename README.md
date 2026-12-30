@@ -77,6 +77,8 @@ npm.cmd run build
 
 以下测试与评测命令独立于数据初始化。
 
+如需单独运行 [24 条分层基线](docs/04-开发计划与评测指标.md#24-条真实模型基线)，使用 `python -m pilot.baseline --model --judge`。它会产生真实 API 用量，省略 `--judge` 可关闭独立评审。每次在 `runtime/baseline-<UTC时间>/` 新建样本清单、逐题记录和汇总报告，使用独立 SQLite 临时库。
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m pilot.evaluate

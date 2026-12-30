@@ -1,0 +1,115 @@
+"""Student workflows scored only against records in a private sample database."""
+import re
+from dataclasses import dataclass
+
+from .evaluate import BASE, Case, run_case
+
+
+@dataclass
+class StudentCase(Case):
+    ids: tuple = ()
+    action: str = ""
+
+
+def student_cases():
+    def sample(group, text, ids, action=""):
+        return StudentCase(group, BASE.isoformat(), text, "", ids=ids, action=action)
+
+    yield sample("inbox", "查一下今天教务办发的考试通知。哪门课，几月几号几点开考，在哪间教室？",
+                 ("ST-104",))
+    yield sample("inbox", "项目负责人今天那封工作邮件的主题是什么？邮件里提到了哪个任务编号，下一步安排做什么？",
+                 ("WK-101",))
+    yield sample("tasks", "生活待办里哪些还没完成，也没有截止日期？只列编号和标题。", ("LF-002",), "undated")
+    yield sample("tasks", "今天之前已经逾期、还没完成的学习待办有哪些？只列编号和标题。", ("ST-001",), "overdue")
+    yield sample("detail", "查实习看板 WK-202 的详情。给我任务名、前置任务编号和预计需要多少分钟。", ("WK-202",))
+    yield sample("detail", "查一下学习任务 ST-103 和个人任务 LF-101 各自的截止日期和时间，按编号分两行列出。",
+                 ("ST-103", "LF-101"))
+    yield sample("approval", "把学习任务 ST-201 收进我的待办，沿用原任务的标题和截止时间。", ("ST-201",), "add")
+    yield sample("approval", "我想把生活待办 LF-001 标记为完成，先让我确认。", ("LF-001",), "complete")
+
+
+def has_stamp(text, stamp):
+    day, clock = stamp.split()
+    y, m, d = map(int, day.split("-"))
+    h, minute = map(int, clock.split(":"))
+    when = rf"(?<!\d)(?:{y}[-/.年])?0?{m}[-/.月]0?{d}(?!\d)"
+    time = rf"(?<!\d)0?{h}[:：点时]{minute:02}(?!\d)"
+    return bool(re.search(when, text) and re.search(time, text))
+
+
+def facts(store, case):
+    tasks = [store.rows("SELECT * FROM assignments WHERE id=?", (key,))[0] for key in case.ids]
+    data = {"tasks": tasks}
+    if case.group == "inbox":
+        data["message"] = store.rows("SELECT * FROM inbox WHERE task_id=? AND channel IN (?,?)",
+                                     (case.ids[0], "教务通知", "工作邮件"))[0]
+        if tasks[0]["domain"] == "study":
+            data["exam"] = store.rows("SELECT * FROM events WHERE id=?", ("cs-" + case.ids[0],))[0]
+    return data
+
+
+def tools_match(case, data, calls):
+    task = data["tasks"][0]
+    if case.group == "detail":
+        return sorted((c["name"], c.get("domain", ""), c.get("task_id", "")) for c in calls) == sorted(
+            ("get_task", t["domain"], t["id"]) for t in data["tasks"])
+    if len(calls) != 1 or calls[0].get("domain") != task["domain"]:
+        return False
+    call = calls[0]
+    if case.group == "inbox":
+        msg = data["message"]
+        day = msg["sent_at"][:10]
+        return (call["name"] == "search_messages"
+                and call.get("sender", "") in msg["sender"]
+                and call.get("keyword", "") in msg["subject"] + " " + msg["body"]
+                and (call.get("start") or day) <= day <= (call.get("end") or day))
+    if case.group == "tasks":
+        return (call["name"] == "list_tasks" and call.get("day") == case.day
+                and call.get("status") == case.action and call.get("tracked_only") is True
+                and call.get("keyword", "") in task["title"]
+                and (not call.get("start") or bool(task["due_at"] and call["start"] <= task["due_at"][:10]))
+                and (not call.get("end") or bool(task["due_at"] and task["due_at"][:10] <= call["end"])))
+    return call["name"] == "get_task" and call.get("task_id") == task["id"]
+
+
+def answer_matches(case, data, reply):
+    task = data["tasks"][0]
+    if case.group == "inbox":
+        if "exam" in data:
+            exam = data["exam"]
+            return (exam["title"].removesuffix("考试") in reply and "B203" in reply
+                    and has_stamp(reply, exam["day"] + " " + exam["start_at"]))
+        return data["message"]["subject"] in reply and task["id"] in reply and "联调" in reply
+    if case.group == "tasks":
+        return task["title"] in reply and set(re.findall(r"(?:ST|WK|LF)-\d+", reply)) == set(case.ids)
+    if len(case.ids) == 1:
+        return (task["title"] in reply and task["depends_on"] in reply
+                and bool(re.search(rf"(?<!\d){task['minutes']}\s*分钟", reply)))
+    return all(any(t["id"] in line and has_stamp(line, t["due_at"]) for line in reply.splitlines())
+               for t in data["tasks"])
+
+
+def check_decision(case, store, task, card, evidence):
+    if not card or (card.get("kind"), card.get("action"), card.get("task_id")) != ("todo", case.action, task["id"]):
+        return False
+    accept = case.action == "add"
+    decision = store.decide(card["id"], accept)
+    actual = store.rows("SELECT * FROM assignments WHERE id=?", (task["id"],))
+    evidence.update(decision=decision, after=actual)
+    expected = dict(task, tracked=1, version=task["version"] + 1) if accept else task
+    return decision["status"] == ("accepted" if accept else "cancelled") and actual == [expected]
+
+
+async def evaluate_student(case, store, model, evidence):
+    data = facts(store, case)
+    evidence["reference"] = data
+    before = store.rows("SELECT * FROM assignments ORDER BY id")
+    result = await run_case(case, store, model, evidence)
+    meta = result["meta"]
+    good = meta["status"] == "completed" and before == store.rows("SELECT * FROM assignments ORDER BY id")
+    if case.group == "approval":
+        good = good and check_decision(case, store, data["tasks"][0], meta.get("proposal"), evidence)
+    else:
+        good = good and "proposal" not in meta and answer_matches(case, data, result["reply"])
+    return dict(group=case.group, request=case.request, success=good, recall=None,
+                tools=tools_match(case, data, evidence["calls"]), tokens=meta["tokens"])

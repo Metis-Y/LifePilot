@@ -161,7 +161,7 @@ def valid_plan(store, case, events, result):
     change = result["meta"].get("proposal")
     if not collision(work["start_at"], work["end_at"]):
         return not change and store.events(case.day) == events
-    if not change or change["event_id"] != work["id"] or store.events(case.day) != events:
+    if not change or change.get("event_id") != work["id"] or store.events(case.day) != events:
         return False
     if collision(change["start"], change["end"]) or minutes(change["end"]) - minutes(change["start"]) != 45:
         return False
@@ -170,30 +170,46 @@ def valid_plan(store, case, events, result):
     return decision["status"] == "accepted" and store.events(case.day) == sorted(expected, key=lambda e:e["start_at"])
 
 
-async def evaluate_case(case, store, model, judge=None):
+async def run_case(case, store, model, evidence):
+    """Record actual tool arguments before invocation, including failed attempts."""
     thread = uid()
     if case.group == "long":
         # Force a summary based on cost, without depending on the number of turns.
         model.budget = min(model.budget, 2048)
         store.save_turn(thread, "已完成上周的课程复习。" * 190, "已记录。", {}, None, "", 0)
-    expected = Counter((TOOLS[d], case.day) for d in case.domains.split())
-    if case.reads:
-        expected = Counter(("read_meeting_notices" if d == "notice" else TOOLS[d], day)
-                           for d, day in case.reads)
-    if case.fault:
-        expected[case.fault, case.day] = MAX_ATTEMPTS
-    calls = Counter()
-    events = expected_items(store, case.reads) if case.reads else store.events(case.day)
     run = Run(store, thread, case.request, model=model, today=BASE)
+    evidence.update(calls=[], trace=run.trace)
     async with connect(store, memory=run.remember) as client:
         async def invoke(name, args):
-            calls[name, args.get("day")] += 1
+            evidence["calls"].append({"name": name, **args})
             if name == case.fault:
                 raise TimeoutError("simulated failure")
             return await client(name, args)
         invoke.schemas = client.schemas
         result = await run.execute(invoke)
     meta = result["meta"]
+    evidence.update(reply=result["reply"], status=meta["status"], route=meta["route"],
+                    tasks=meta["tasks"], proposal=meta.get("proposal"),
+                    recalled=[m["id"] for m in meta["memories"]], compressed=meta["compressed"])
+    return result
+
+
+async def evaluate_case(case, store, model, judge=None, *, evidence=None):
+    expected = Counter((TOOLS[d], case.day) for d in case.domains.split())
+    if case.reads:
+        expected = Counter(("read_meeting_notices" if d == "notice" else TOOLS[d], day)
+                           for d, day in case.reads)
+    if case.fault:
+        expected[case.fault, case.day] = MAX_ATTEMPTS
+    events = expected_items(store, case.reads) if case.reads else store.events(case.day)
+    evidence = {} if evidence is None else evidence
+    evidence["reference"] = {"events": events, "fault": case.fault,
+                             "memories": [store.rows("SELECT body FROM memories WHERE id=?", (key,))[0]["body"]
+                                          for key in case.target]}
+    result = await run_case(case, store, model, evidence)
+    meta = result["meta"]
+    calls = Counter((c["name"], c.get("day")) for c in evidence["calls"])
+    evidence["expected_calls"] = list(expected.elements())
     good = meta["route"]["day"] == case.day
     if case.reads:
         good = (meta["status"] == "completed" and "proposal" not in meta
@@ -201,11 +217,15 @@ async def evaluate_case(case, store, model, judge=None):
     elif case.fault:
         good &= "不可用" in result["reply"] and "proposal" not in meta
     elif case.group in ("plan", "memory"):
-        good &= meta["route"]["intent"] == "plan" and valid_plan(store, case, events, result)
+        good &= (meta["status"] == "completed" and meta["route"]["intent"] == "plan"
+                 and valid_plan(store, case, events, result))
+        evidence["after"] = store.events(case.day)
     else:
         good &= "proposal" not in meta and all(e["title"] in result["reply"] for e in events if e["domain"] in case.domains.split())
         if case.group == "long":
             good &= meta["compressed"]
+    if not case.fault:
+        good &= meta["status"] == "completed"
     hits = {m["id"] for m in meta["memories"]}.intersection(case.target)
     row = dict(group=case.group, request=case.request, success=good,
                recall=len(hits)/len(case.target) if case.target else None,
@@ -251,18 +271,23 @@ async def main(live, review=False, limit=None):
                 row = dict(group=case.group, request=case.request, success=False, tools=False,
                            tokens=None, recall=0 if case.target else None, error=type(exc).__name__)
             results.append(row)
-    recalls = [r["recall"] for r in results if r["recall"] is not None]
-    metrics = {"mode":mode, "n":len(results),
-               "task_success":mean(r["success"] for r in results),
-               "memory_recall_at_4":mean(recalls) if recalls else None,
-               "tool_exact_match":mean(r["tools"] for r in results),
-               "mean_tokens":mean(r["tokens"] for r in results) if all(r["tokens"] is not None for r in results) else None}
+    metrics = summarize(results, mode)
     report = {"metrics":metrics,"cases":results}
     if judge:
         report["judge"] = {"model":judge.name, "tokens":judge.tokens if judge.usage_complete else None}
     suffix = f"-{limit}" if limit else ""
     (output/f"eval-{mode}{suffix}.json").write_text(json.dumps(report,ensure_ascii=False,indent=2), encoding="utf-8")
     print(json.dumps(metrics,indent=2))
+
+
+def summarize(results, mode):
+    recalls = [r["recall"] for r in results if r["recall"] is not None]
+    return {"mode": mode, "n": len(results),
+            "task_success": mean(r["success"] for r in results),
+            "memory_recall_at_4": mean(recalls) if recalls else None,
+            "tool_exact_match": mean(r["tools"] for r in results),
+            "mean_tokens": mean(r["tokens"] for r in results)
+            if all(r["tokens"] is not None for r in results) else None}
 
 
 if __name__ == "__main__":
