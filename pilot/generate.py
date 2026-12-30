@@ -1,4 +1,4 @@
-"""Optional model-assisted rewrite of synthetic workplace notifications only."""
+"""Initialize samples and optionally rewrite workplace notifications with a model."""
 import asyncio
 import argparse
 from .config import configured_store, load_settings
@@ -39,4 +39,9 @@ if __name__ == "__main__":
             raise SystemExit("请先配置 PILOT_MODEL 和 PILOT_BASE_URL")
         print("已改写模拟通知", asyncio.run(enrich(db, llm)))
     else:
-        print("本地数据已就绪，已有记录不会重置。")
+        counts = db.rows("""SELECT (SELECT COUNT(*) FROM events) AS events,
+                          (SELECT COUNT(*) FROM inbox) AS inbox,
+                          (SELECT COUNT(*) FROM assignments) AS tasks,
+                          (SELECT COUNT(*) FROM assignments WHERE tracked=1) AS tracked""")[0]
+        print("样例已就绪，保留已有记录。当前共 {events} 条日程，{inbox} 条收件箱消息，"
+              "{tasks} 项任务，其中 {tracked} 项已加入待办。".format(**counts))

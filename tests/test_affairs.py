@@ -16,6 +16,27 @@ FIRST = date(2026, 11, 1)
 DAY = FIRST.isoformat()
 
 
+@pytest.mark.asyncio
+async def test_student_message_to_todo_survives_restart(tmp_path):
+    path = tmp_path / "student.sqlite"
+    db = Store(path, first=FIRST)
+    assert not db.rows("""SELECT i.id FROM inbox i LEFT JOIN assignments t
+                          ON i.task_id=t.id AND i.domain=t.domain WHERE t.id IS NULL""")
+    assert not db.rows("""SELECT t.id FROM assignments t LEFT JOIN assignments p
+                          ON t.depends_on=p.id AND t.domain=p.domain
+                          WHERE t.depends_on IS NOT NULL AND p.id IS NULL""")
+    question = "导师最近布置的实验什么时候交？如果还没记，帮我加到待办"
+    out = await Run(db, "x", question, today=FIRST, model=Model(False)).execute()
+    assert [c["name"] for c in out["meta"]["calls"]] == ["search_messages", "get_task", "list_tasks"]
+    proposal = out["meta"]["proposal"]
+    assert proposal["task_id"] == "ST-101" and "2026-11-04 21:00" in proposal["after"]
+    assert get_task(db, "study", "ST-101")["task"]["tracked"] == 0
+    assert db.decide(proposal["id"], True)["status"] == "accepted"
+    reopened = Store(path)
+    assert get_task(reopened, "study", "ST-101")["task"]["tracked"] == 1
+    assert reopened.rows("SELECT COUNT(*) AS n FROM inbox")[0]["n"] == 32
+
+
 @pytest.fixture
 def store(tmp_path):
     db = Store(tmp_path / "affairs.sqlite", first=FIRST)

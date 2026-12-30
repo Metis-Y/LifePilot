@@ -7,6 +7,7 @@ from .planning import PlanTask
 from .tools import READ_TOOLS, ROLE_TOOLS, SHARED
 
 MAX_READS = 3
+TASK_KEY = re.compile(r"(?<![a-z0-9])(?:(?:ST|WK|LF)-\d+|[a-f0-9]{32})(?![a-z0-9])", re.I)
 ARGUMENTS = {
     "search_messages": {"sender", "keyword", "start", "end"},
     "list_tasks": {"day", "keyword", "start", "end", "status", "tracked_only"},
@@ -39,6 +40,8 @@ def authorize(task, day, name, args):
         raise ValueError("未知的待办状态")
     if "tracked_only" in args and type(args["tracked_only"]) is not bool:
         raise ValueError("无效的待办范围")
+    if name == "search_messages" and not args.get("end"):
+        args = dict(args, end=day)
     check_range(args.get("start"), args.get("end"))
     return dict(args, domain=task["agent"]) if name in SHARED else args
 
@@ -73,7 +76,7 @@ def describe_items(report, question):
     if re.search("飞书|消息", question):
         lines += report.get("notices", [])
     for msg in report.get("messages", []):
-        lines.append(f"{msg['sent_at']} · {msg['sender']} · {msg['subject']}\n{msg['body']}")
+        lines.append(f"{msg['sent_at']} · {msg['channel']} · {msg['sender']} · {msg['subject']}\n{msg['body']}")
     for t in report.get("tasks", []):
         lines.append(f"{t['id']} · {describe_task(t)}")
     if "task" in report:
@@ -81,7 +84,8 @@ def describe_items(report, question):
         if not t:
             lines.append("在本领域未查到该编号")
         else:
-            lines.append(f"{t['id']} · {describe_task(t)}\n{t['details'] or ''}")
+            tracked = "已加入待办" if t["tracked"] else "未加入待办"
+            lines.append(f"{t['id']} · {describe_task(t)}\n{t['source']} · {tracked}\n{t['details'] or ''}")
             if t.get("depends_on"):
                 lines.append("前置事项 · " + t["depends_on"])
     if report.get("truncated"):
@@ -89,17 +93,23 @@ def describe_items(report, question):
     return "\n".join(lines) or "没有记录"
 
 
+def demo_task_id(question):
+    match = TASK_KEY.search(question)
+    if match:
+        return match[0].upper() if "-" in match[0] else match[0].lower()
+
+
 def demo_request(question, day, domains):
     """Route offline samples only. The live Supervisor supplies its own plan."""
-    if not re.search("待办|导师|实验|竞赛|比赛|考试|邮件|通知|截止|逾期|项目任务|作业|任务编号", question):
+    number = demo_task_id(question)
+    if not number and not re.search("待办|导师|实验|竞赛|比赛|考试|邮件|通知|截止|逾期|项目任务|项目开发|联调|作业|任务编号", question):
         return None
-    if re.search("导师|实验|竞赛|比赛|考试|作业", question) and "study" not in domains:
+    if re.search("(?<!实习)导师|实验|竞赛|比赛|考试|作业", question) and "study" not in domains:
         domains.append("study")
-    if re.search("邮件|项目|实习", question) and "work" not in domains and "study" not in domains:
+    if re.search("邮件|项目|实习|联调", question) and "work" not in domains and "study" not in domains:
         domains.append("work")
-    key = re.search(r"\b(?:ST|WK|LF)-\d+\b|\b[a-f0-9]{32}\b", question, re.I)
-    if key and "-" in key[0]:
-        domains = [{"ST": "study", "WK": "work", "LF": "life"}[key[0][:2].upper()]]
+    if number and "-" in number:
+        domains = [{"ST": "study", "WK": "work", "LF": "life"}[number[:2]]]
     todo = None
     if "待办" in question:
         action = next((a for a, pattern in [
@@ -112,7 +122,7 @@ def demo_request(question, day, domains):
             priority = re.search(r"([高中低])优先级", question)
             due = re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", question)
             todo = TodoRequest(domain=target, action=action, title=title[1].strip() if title else None,
-                               task_id=key[0] if key else None, priority=priority[1] if priority else None,
+                               task_id=number, priority=priority[1] if priority else None,
                                due_at=due[0] if due else None)
             domains = [target]
     tasks = [PlanTask(id=f"T{i}", agent=d, goal=question[:300])
@@ -128,13 +138,13 @@ def demo_step(task, day, question, previous, todo, inputs):
         return fixed, {"day": day}
     if previous.get("exchanges") and "messages" not in previous and "tasks" not in previous:
         return None
-    key = re.search(r"\b(?:ST|WK|LF)-\d+\b|\b[a-f0-9]{32}\b", question, re.I)
-    if fixed == "get_task" or key or (todo and todo.get("task_id")):
-        number = inputs.get("task_id") or (key[0] if key else (todo or {}).get("task_id"))
+    number = inputs.get("task_id") or demo_task_id(question) or (todo or {}).get("task_id")
+    if fixed == "get_task" or number:
         return "get_task", {"task_id": number}
-    topic = next((item for item in ("实验", "竞赛", "考试", "项目", "聚餐", "运动", "作业")
+    topic = next((item for item in ("实验", "竞赛", "考试", "联调", "项目", "聚餐", "运动", "作业")
                   if item in question), "")
-    if role != "life" and (fixed == "search_messages" or re.search("导师|邮件|通知", question)):
+    exam_time = "考试" in question and not re.search("待办|复习|任务", question)
+    if role != "life" and (fixed == "search_messages" or re.search("导师|邮件|通知", question) or exam_time):
         if "messages" not in previous:
             return "search_messages", dict(keyword=topic, sender="导师" if "导师" in question else "", end=day)
         if not previous["messages"]:
@@ -148,7 +158,7 @@ def demo_step(task, day, question, previous, todo, inputs):
     if "tasks" in previous:
         return None
     args = dict(day=day, keyword=(todo or {}).get("title") or topic,
-                tracked_only="待办" in question, status="all" if todo or "已完成" in question else "open")
+                tracked_only="待办" in question, status="all" if todo else "done" if "已完成" in question else "open")
     if "逾期" in question:
         args.update(status="overdue")
     elif "无期限" in question or "没有截止" in question:
@@ -157,4 +167,6 @@ def demo_step(task, day, question, previous, todo, inputs):
         current = date.fromisoformat(day)
         start = current - timedelta(days=current.weekday())
         args.update(start=start.isoformat(), end=(start + timedelta(days=6)).isoformat())
+    elif not todo and re.search("今天|明天|后天", question):
+        args.update(start=day, end=day)
     return "list_tasks", args

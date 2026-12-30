@@ -12,6 +12,7 @@ from . import affairs
 from .config import REDIS_PREFIX, connect_pg
 from .context_cache import ContextCache, Snapshot, validate_tool_links
 from .seed import fixtures
+from .student import seed_student
 
 
 def dump(value):
@@ -72,11 +73,21 @@ class Store:
                 q(statement)
             q("INSERT INTO instance VALUES ('cache_id',?) ON CONFLICT(name) DO NOTHING", (uid(),))
             self.cache_id = q("SELECT value FROM instance WHERE name='cache_id'").fetchone()["value"]
-            if not q("SELECT 1 FROM events LIMIT 1").fetchone():
-                events, notes, memories = fixtures(first or date.today())
+            earliest = q("SELECT MIN(day) AS day FROM events").fetchone()["day"]
+            if earliest:
+                first = date.fromisoformat(earliest)
+            else:
+                first = first or date.today()
+                events, notes, memories = fixtures(first)
                 q("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,0)", events, many=True)
                 q("INSERT INTO notices VALUES (?,?,?)", notes, many=True)
                 q("INSERT INTO memories VALUES (?,?,?,NULL)", memories, many=True)
+            changed = seed_student(q, first)
+        if changed and self.cache is not None:
+            try:
+                self.cache.delete(*(self._event_key(day, role) for day, role in changed))
+            except RedisError:
+                pass  # Existing calendar entries expire within five minutes.
         if dsn:
             from .checkpoints import setup_postgres
             setup_postgres(dsn)
@@ -145,11 +156,14 @@ class Store:
             q("INSERT INTO memories VALUES(?,'semantic',?,?)", (key_id, body, embedding))
             return {"status": "added", "id": key_id}
 
+    def _event_key(self, day, domain):
+        return f"{REDIS_PREFIX}{self.cache_id}:v1:{domain}:{day}"
+
     def events(self, day, domain=None):
         # Cache only immutable fixture data. Work and all-domain reads must reflect approvals immediately.
         cached = self.cache is not None and domain in ("study", "life")
         if cached:
-            key = f"{REDIS_PREFIX}{self.cache_id}:v1:{domain}:{day}"
+            key = self._event_key(day, domain)
             try:
                 raw = self.cache.get(key)
                 if raw:

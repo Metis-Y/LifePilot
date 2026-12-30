@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { ArrowUpRight, BriefcaseBusiness, CalendarRange, GraduationCap, LoaderCircle } from 'lucide-vue-next'
+import { ArrowUpRight, CalendarRange, GraduationCap, LoaderCircle, Mail } from 'lucide-vue-next'
 import { pretty, shift, week } from '../dates.js'
 import ChatBox from '../components/ChatBox.vue'
 import MessageItem from '../components/MessageItem.vue'
@@ -29,7 +29,7 @@ const suggestions = computed(() => {
   return [
     { title: '协调日程', text: '帮我协调' + when + '的安排', color: 'plan', icon: CalendarRange },
     { title: '查询课表', text: '明天有哪些课程？', color: 'study', icon: GraduationCap },
-    { title: '查看工作', text: '今天有哪些会议？', color: 'work', icon: BriefcaseBusiness },
+    { title: '导师通知', text: '导师最近布置的实验什么时候交？', color: 'work', icon: Mail },
   ]
 })
 
