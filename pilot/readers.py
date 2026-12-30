@@ -15,6 +15,10 @@ ARGUMENTS = {
 }
 
 
+class ReadValidationError(ValueError):
+    """A fixed diagnostic safe to include in the execution trace."""
+
+
 def allowed_tools(task):
     role = task["agent"]
     chosen = task.get("tool")
@@ -25,24 +29,35 @@ def allowed_tools(task):
     return ROLE_TOOLS[role]
 
 
-def authorize(task, day, name, args):
+def authorize(task, day, name, args, *, fixed_day=True):
     if name not in allowed_tools(task) or not isinstance(args, dict):
-        raise ValueError("工具或参数未授权")
+        raise ReadValidationError("工具或参数未授权")
     fields = ARGUMENTS.get(name, {"day"})
-    if args.keys() - fields or ("day" in fields and args.get("day") != day):
-        raise ValueError("工具参数超出范围")
-    if name == "get_task" and not args.get("task_id"):
-        raise ValueError("缺少任务编号")
+    if args.keys() - fields:
+        raise ReadValidationError("工具参数超出范围")
+    if "day" in fields and not args.get("day"):
+        raise ReadValidationError("缺少查询日期")
+    if "day" in fields and fixed_day and args["day"] != day:
+        raise ReadValidationError("日期与计划不符")
     for key in ("task_id", "keyword", "sender"):
         if key in args and (not isinstance(args[key], str) or len(args[key]) > 120):
-            raise ValueError("无效的查询条件")
+            raise ReadValidationError("无效的查询条件")
+    if name == "get_task" and not args.get("task_id", "").strip():
+        raise ReadValidationError("缺少任务编号")
     if args.get("status", "open") not in ("open", "done", "all", "undated", "overdue"):
-        raise ValueError("未知的待办状态")
+        raise ReadValidationError("未知的待办状态")
     if "tracked_only" in args and type(args["tracked_only"]) is not bool:
-        raise ValueError("无效的待办范围")
-    if name == "search_messages" and not args.get("end"):
+        raise ReadValidationError("无效的待办范围")
+    if name == "search_messages" and args.get("end") is None:
         args = dict(args, end=day)
-    check_range(args.get("start"), args.get("end"))
+    try:
+        for key in ("day", "start", "end"):
+            value = args.get(key)
+            if value is not None and date.fromisoformat(value).isoformat() != value:
+                raise ValueError
+        check_range(args.get("start"), args.get("end"))
+    except (TypeError, ValueError):
+        raise ReadValidationError("查询日期或日期范围无效") from None
     return dict(args, domain=task["agent"]) if name in SHARED else args
 
 
@@ -65,14 +80,16 @@ def absorb(report, name, payload, question):
         items = payload["events"]
         if not isinstance(items, list) or any(i["domain"] != domain or i["day"] != day for i in items):
             raise ValueError("日程不属于当前任务")
-        report["events"] = items
+        report["events"] = list({i["id"]: i for i in report["events"] + items}.values())
         if name == "read_work":
-            report["notices"] = payload.get("notices", [])
+            report["notices"] = report.get("notices", []) + payload.get("notices", [])
     report["text"] = describe_items(report, question)
 
 
 def describe_items(report, question):
-    lines = [f"{e['start_at']}–{e['end_at']}  {e['title']} · {e['place']}" for e in report["events"]]
+    multi_day = any(e["day"] != report["day"] for e in report["events"])
+    lines = [(e["day"] + " " if multi_day else "") +
+             f"{e['start_at']}–{e['end_at']}  {e['title']} · {e['place']}" for e in report["events"]]
     if re.search("飞书|消息", question):
         lines += report.get("notices", [])
     for msg in report.get("messages", []):

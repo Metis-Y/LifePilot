@@ -137,7 +137,9 @@ def exchanges(report):
 def public_result(report):
     extras = {k: report[k] for k in ("messages", "tasks", "task", "truncated") if k in report}
     if "meeting" in report:
-        return dict(day=report["day"], date=report["meeting"]["date"], meeting=report["meeting"], **extras)
+        extras.update(date=report["meeting"]["date"], meeting=report["meeting"])
+        if not report.get("events") and "notices" not in report:
+            return dict(day=report["day"], **extras)
     if report["domain"] == "coordination":
         return dict(day=report["day"], text=report["text"])
     data = dict(day=report["day"], events=report["events"], **extras)
