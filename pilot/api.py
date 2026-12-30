@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .checkpoints import checkpoints
-from .config import ROOT, chat_ready, configured_store, load_settings
+from .config import ROOT, chat_ready, configured_store, load_settings, setting
 from .graph import Run
 from .store import uid, dump, preference_key
 from .tools import connect
@@ -137,7 +137,8 @@ def create_app(database=None):
                     if row:
                         run = await asyncio.to_thread(Run.reopen, store, row, emit)
                     else:
-                        run = await asyncio.to_thread(Run, store, thread, question, emit)
+                        run = await asyncio.to_thread(Run, store, thread, question, emit,
+                                                      strategy=setting("ORCHESTRATION", "direct"))
                     result = await run.execute(choice=choice)
                     queue.put_nowait(("result", result))
                 except Exception as error:

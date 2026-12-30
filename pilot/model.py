@@ -60,6 +60,13 @@ class PreferenceDecision(BaseModel):
     change_quote: str = ""
 
 
+class PreferenceReview(BaseModel):
+    """Direct delegation has no remaining task graph for the reviewer to supply."""
+    action: Literal["add", "duplicate", "update", "uncertain", "ignore"]
+    target_id: str | None = None
+    change_quote: str = ""
+
+
 class Report(BaseModel):
     text: str = Field(min_length=1, max_length=2400)
 
@@ -100,12 +107,12 @@ class Model:
         except (LookupError, OSError, ValueError):
             return len(text.encode("utf-8")) // 2
 
-    async def _invoke(self, prompt, messages, tools=None):
+    async def _invoke(self, prompt, messages, tools=None, *, parallel=False):
         deepseek = urlsplit(self.base).hostname == "api.deepseek.com"
         chat = self.chat
         if tools:
-            # One decision per worker step. Parallelism stays in the DAG.
-            chat = chat.bind_tools(tools, parallel_tool_calls=False if deepseek else None)
+            # Only the direct Supervisor may delegate several independent calls at once.
+            chat = chat.bind_tools(tools, parallel_tool_calls=parallel if deepseek else None)
         elif deepseek:
             # A synthesis turn can see earlier tool receipts but must return a JSON object.
             chat = chat.bind(response_format={"type": "json_object"})
@@ -116,6 +123,12 @@ class Model:
         else:
             self.usage_complete = False
         return response
+
+    async def delegate(self, prompt, messages, tools):
+        response = await self._invoke(prompt, messages, tools, parallel=True)
+        if response.invalid_tool_calls:
+            raise ValueError("专业 Agent 调用参数无效")
+        return response.tool_calls, response.text.strip()
 
     async def request_read(self, messages, tool, day, domain):
         """One decision in a bounded read loop, with an optional stop after the first result."""

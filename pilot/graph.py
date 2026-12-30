@@ -1,4 +1,4 @@
-"""One validated plan per request, executed in checkpointed LangGraph waves."""
+"""Checkpointed LangGraph workers shared by planned and direct delegation."""
 import asyncio
 import json
 import logging
@@ -13,11 +13,13 @@ from pydantic import BaseModel, Field, TypeAdapter
 
 from .affairs import draft_todo
 from .checkpoints import checkpoints
+from .config import setting
 from .dag import leaves, merge_results, progress, ready
 from .memory import compact, native_messages, recall, save_memory
-from .model import Answer, CLOCK, DOMAINS, Model, PreferenceDecision, Report, Route, Shift
+from .model import Answer, CLOCK, DOMAINS, Model, PreferenceDecision, PreferenceReview, Report, Route, Shift
+from .orchestration import STRATEGIES
 from .planning import (COORDINATION_LABEL, NOTICE_TOOL, PlanTask, canonical_agent,
-                       exchanges, meeting_plan, plan_for, task_job)
+                       exchanges, meeting_plan, task_job)
 from .readers import MAX_READS, absorb, allowed_tools, authorize, demo_request, demo_step
 from .retry import MAX_ATTEMPTS, backoff, transient
 from .store import dump, uid
@@ -57,6 +59,9 @@ MEMORY_NOTES = {
 
 
 class State(TypedDict, total=False):
+    strategy: str
+    again: bool
+    batches: list
     route: dict
     invalid_plan: bool
     tasks: list[dict]
@@ -190,9 +195,14 @@ def demo_analysis(events, meetings, inputs):
 
 class Run:
     """One invocation, with no shared per-request mutable state."""
-    def __init__(self, store, thread, question, emit=None, model=None, today=None):
+    def __init__(self, store, thread, question, emit=None, model=None, today=None, *, strategy=None):
         self.store, self.thread, self.question = store, thread, question
         self.model = model or Model()
+        self.strategy = strategy or setting("ORCHESTRATION", "planned")
+        if self.strategy not in STRATEGIES:
+            raise ValueError("PILOT_ORCHESTRATION 应为 planned 或 direct")
+        if not self.model.name:
+            self.strategy = "planned"  # Offline fixtures have no model to call agents.
         self.run_id = uid()
         self.resuming = False
         self.today = today or date.today()
@@ -210,19 +220,25 @@ class Run:
 
     async def remember(self, content):
         async def review(quote, candidates):
-            return await self.model.ask(PreferenceDecision, ROUTING +
-                "复核长期偏好并同时路由其余请求。只有偏好时 route.intent=memory，day 填今天，domains 为空。"
+            direct = self.strategy == "direct"
+            prompt = ("只复核长期偏好。" if direct else ROUTING +
+                      "复核长期偏好并同时路由其余请求。只有偏好时 route.intent=memory，day 填今天，domains 为空。")
+            result = await self.model.ask(PreferenceReview if direct else PreferenceDecision, prompt +
                 "仅以最后一条用户消息为依据。确认摘录完整保留主语、否定、条件和时间范围，"
                 "临时要求、假设、转述、敏感凭据、操作指令、拒绝保存或断章取义一律 ignore。"
                 "全新偏好为 add。含义相同用 duplicate。只有用户明确改变同一范围的旧偏好才用 update，"
                 "change_quote 必须逐字摘录包含明确变更意图和新偏好的原话。duplicate 和 update 的"
                 " target_id 必须来自候选。冲突或替换范围不明用 uncertain。不得将记偏好理解为修改日历。",
                 {**self.request, "quote": quote, "candidates": candidates}, messages=self.messages)
+            if direct:
+                return PreferenceDecision(route=Route(intent="memory", day=self.today.isoformat()),
+                                          **result.model_dump())
+            return result
 
         result, route = await save_memory(self.store, self.model, self.question, content, review)
         return {**result, "route": route.model_dump() if route else None}
 
-    async def handle_memory_call(self, call):
+    async def record_memory(self, call):
         args = call.get("args")
         if (call.get("name") != "save_memory" or not isinstance(call.get("id"), str)
                 or not call["id"].strip() or not isinstance(args, dict)
@@ -241,12 +257,16 @@ class Run:
         self.append_tools([{"call": {"id": call["id"], "type": "function",
                                     "function": {"name": "save_memory", "arguments": dump(args)}},
                             "content": dump(result)}])
+        return route
+
+    async def handle_memory_call(self, call):
+        route = await self.record_memory(call)
         if route:
             return Route.model_validate(route)
         return await self.model.ask(Route, ROUTING + "仅路由剩余请求。只有偏好时 intent=memory，day 填今天。",
                                     self.request, messages=self.messages)
 
-    async def supervisor(self, state):
+    async def prepare(self):
         self.log("Supervisor", "分析请求，选择所需角色")
         self.summary, self.cursor = await compact(self.model, self.summary, self.history,
                                                   self.question, self.pending)
@@ -256,24 +276,34 @@ class Run:
         self.messages.append({"role": "user", "content": self.question})
         self.tool_start = len(self.messages)
         self.request = {"today": self.today.isoformat(), "summary": self.summary, "pending": self.pending}
+
+    async def supervisor(self, state):
+        if "session" not in state:
+            await self.prepare()
+        if self.strategy == "direct":
+            self.log("Supervisor", f"直接调用 · 第 {len(state.get('batches', [])) + 1} 轮决策")
         try:
-            route = await self.route_request()
-            tasks = plan_for(route)
+            decision = await STRATEGIES[self.strategy].decide(self, state)
+            route, tasks = decision.route, decision.tasks
         except ValueError:
             # A malformed model plan is terminal. Never offer to replay it as a lost connection.
-            self.log("调度器", "计划格式或依赖无效，已停止派发")
+            self.log("调度器", "委派参数无效，已停止派发" if self.strategy == "direct"
+                     else "计划格式或依赖无效，已停止派发")
             route = Route(intent="clarify", domains=[], day=self.today.isoformat(),
                           question="未能生成有效的任务计划。请说明要核对的日期和事项后重试。")
-            tasks = None
-        if tasks is not None:
+            decision = None
+            tasks = [PlanTask.model_validate(t) for t in state.get("tasks", [])]
+        if decision:
             names = "、".join(dict.fromkeys(LABELS[t.agent] for t in tasks))
             self.log("Supervisor", "处理偏好" if route.intent == "memory" else f"{route.day} · {names or '需要补充信息'}")
-            if tasks:
+            if tasks and self.strategy == "planned":
                 self.log("调度器", f"计划校验通过，共 {len(tasks)} 项任务")
         session = dict(messages=list(self.messages), tool_start=self.tool_start,
                        request=self.request, cursor=self.cursor, memory_write=self.memory_write)
-        return dict(route=route.model_dump(), tasks=[t.model_dump() for t in tasks or []],
-                    invalid_plan=tasks is None, session=session, metrics=self.metrics())
+        return dict(route=route.model_dump(), tasks=[t.model_dump() for t in tasks],
+                    strategy=self.strategy, again=bool(decision and decision.again),
+                    batches=decision.batches if decision else state.get("batches", []),
+                    invalid_plan=decision is None, session=session, metrics=self.metrics())
 
     async def route_request(self):
         if self.model.name:
@@ -294,6 +324,7 @@ class Run:
                     usage_complete=self.model.usage_complete)
 
     def restore(self, state):
+        self.strategy = state.get("strategy", "planned")
         session, metrics = state["session"], state["metrics"]
         self.messages, self.tool_start = list(session["messages"]), session["tool_start"]
         self.request, self.cursor = session["request"], session["cursor"]
@@ -328,6 +359,8 @@ class Run:
             if todo and task["agent"] == todo["domain"]:
                 job["todo"] = todo
             jobs.append(Send("worker", job))
+        if not jobs and state.get("again") and all(r["status"] == "success" for r in state["reports"].values()):
+            return "supervisor"
         return jobs or "finish"
 
     def select(self, state):
@@ -561,6 +594,7 @@ class Run:
             task["read_count"] = len(report.get("reads", []))
         recalled = {m["id"]: m for r in state["reports"].values() for m in r.get("memories", [])}
         meta = dict(run_id=self.run_id, status=status, tasks=tasks,
+                    strategy=self.strategy,
                     route=state["route"], trace=self.trace, calls=calls, memories=list(recalled.values()),
                     tokens=self.model.tokens if self.model.name and self.model.usage_complete else None,
                     compressed=bool(self.cursor), mode="model" if self.model.name else "demo")
@@ -594,8 +628,9 @@ class Run:
             if change:
                 route.day = change["day"]
         else:
-            answer = await self.summarize(route, reports if failed else final,
-                                          messages if len(final) == len(reports) else self.with_receipts(final))
+            use_all = failed or self.strategy == "direct"
+            answer = await self.summarize(route, reports if use_all else final,
+                                          messages if use_all or len(final) == len(reports) else self.with_receipts(final))
         if route.todo and not failed:
             change, note = await asyncio.to_thread(draft_todo, self.store, route.todo, reports, route.day)
             answer.text = answer.text[:2100] + "\n\n" + note
@@ -616,7 +651,7 @@ class Run:
             builder.add_node(name, getattr(self, name))
             builder.add_edge(name, "gate")
         builder.add_node("gate", self.gate)
-        builder.add_conditional_edges("gate", self.dispatch, ["worker", "select", "finish"])
+        builder.add_conditional_edges("gate", self.dispatch, ["worker", "select", "finish", "supervisor"])
         builder.add_node("finish", self.finish)
         builder.add_edge("finish", END)
         return builder.compile(checkpointer=saver)

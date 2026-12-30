@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 import httpx
 
-from .config import load_settings
+from .config import load_settings, setting
 from .evaluate import BASE, Review, cases, evaluate_case, summarize
 from .model import Model, non_thinking_options
 from .store import Store, dump
@@ -125,6 +125,7 @@ async def main(review=False):
     output = Path("runtime") / ("baseline-" + started)
     output.mkdir(parents=True, exist_ok=False)
     settings = dict(revision=revision, started=started, today=BASE.isoformat(), model=chat.name,
+                    orchestration=setting("ORCHESTRATION", "planned"),
                     embedding=chat.embedding, judge=judge.name if judge else None, thinking=False,
                     cases=[asdict(c) for c in picked])
     save(output / "manifest.json", settings)
