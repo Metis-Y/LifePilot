@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import Field, field_validator, model_validator
 
 from .dag import MAX_TASKS, Task, validate_graph
-from .tools import READ_TOOLS
+from .tools import READ_TOOLS, ROLE_TOOLS
 
 READERS = tuple(READ_TOOLS)
 COORDINATION_LABEL = "Coordination Agent"
@@ -19,8 +19,13 @@ EXPORTS = {
     "read_courses": {"day", "events"},
     "read_personal": {"day", "events"},
     NOTICE_TOOL: {"day", "date", "meeting"},
+    "search_messages": {"day", "messages"},
+    "list_tasks": {"day", "tasks"},
+    "get_task": {"day", "task"},
     None: {"day", "text"},
 }
+TASK_FIELDS = {"id", "domain", "title", "source", "due_at", "priority", "status", "tracked", "minutes"}
+MESSAGE_FIELDS = {"id", "domain", "sender", "subject", "channel", "sent_at", "body", "task_id"}
 MEETING_FIELDS = {"id", "title", "date", "start", "end"}
 EVENT_FIELDS = {"id", "domain", "day", "title", "start_at", "end_at", "place", "editable", "version"}
 
@@ -32,7 +37,8 @@ def canonical_agent(agent):
 class PlanTask(Task):
     agent: Literal["work", "study", "life", "coordination"]
     goal: str = Field(default="", max_length=300)
-    tool: Literal["read_work", "read_courses", "read_personal", "read_meeting_notices"] | None = None
+    tool: Literal["read_work", "read_courses", "read_personal", "read_meeting_notices",
+                  "search_messages", "list_tasks", "get_task"] | None = None
     day: str | None = None
     inputs: dict[str, str] | None = Field(default=None, max_length=MAX_TASKS * 2)
 
@@ -56,26 +62,29 @@ class PlanTask(Task):
 
     @model_validator(mode="after")
     def authorize(self):
-        allowed = READ_TOOLS.get(self.agent)
-        if self.tool is None:
-            self.tool = allowed
-        if self.tool != allowed and not (self.agent == "work" and self.tool == NOTICE_TOOL):
+        if self.tool is not None and self.tool not in ROLE_TOOLS.get(self.agent, ()):
             raise ValueError("工具超出角色权限")
         if self.day and "day" in (self.inputs or {}):
             raise ValueError("任务日期不能同时指定常量和引用")
         return self
 
 
-def valid_path(tool, path):
+def valid_path(spec, path):
     if not path:
         return True
     field, *tail = path
-    if field not in EXPORTS[tool]:
+    tools = ROLE_TOOLS[spec.agent] if spec.tool is None and spec.agent in READERS else [spec.tool]
+    if not any(field in EXPORTS[t] for t in tools):
         return False
     if not tail:
         return True
     if field == "meeting":
         return len(tail) == 1 and tail[0] in MEETING_FIELDS
+    if field == "task":
+        return len(tail) == 1 and tail[0] in TASK_FIELDS | {"details", "depends_on"}
+    if field in ("tasks", "messages") and re.fullmatch(r"[0-9]{1,4}", tail[0]):
+        allowed = TASK_FIELDS if field == "tasks" else MESSAGE_FIELDS
+        return len(tail) == 1 or (len(tail) == 2 and tail[1] in allowed)
     if field in ("events", "notices") and re.fullmatch(r"[0-9]{1,4}", tail[0]):
         return len(tail) == 1 or (field == "events" and len(tail) == 2 and tail[1] in EVENT_FIELDS)
     return False
@@ -88,7 +97,7 @@ def validate_plan(tasks):
         for name, ref in (task.inputs or {}).items():
             source, *path = ref.split(".")
             if (not name.isidentifier() or len(name) > 48 or source not in task.needs
-                    or not valid_path(ids[source].tool, path)):
+                    or not valid_path(ids[source], path)):
                 raise ValueError("输入必须引用直接依赖的公开结果")
             if name == "day" and (not path or path[-1] not in ("day", "date")):
                 raise ValueError("日期参数必须引用日期字段")
@@ -103,7 +112,7 @@ def plan_for(route):
     if route.tasks:
         return validate_plan(route.tasks)
     # Compact syntax for single-date requests. Only the requested domains are read.
-    tasks = [PlanTask(id=f"T{i}", agent=d) for i, d in enumerate(route.domains, 1)]
+    tasks = [PlanTask(id=f"T{i}", agent=d, tool=READ_TOOLS[d]) for i, d in enumerate(route.domains, 1)]
     if route.intent == "plan":
         tasks.append(PlanTask(id=f"T{len(tasks)+1}", agent="coordination", needs=[t.id for t in tasks]))
     return validate_plan(tasks)
@@ -112,19 +121,29 @@ def plan_for(route):
 def meeting_plan(domains):
     """Offline sample only. Live plans need no particular topology."""
     tasks = [PlanTask(id="T1", agent="work", tool=NOTICE_TOOL)]
-    tasks.extend(PlanTask(id=f"T{i}", agent=d, needs=["T1"], inputs={"day": "T1.date"})
+    tasks.extend(PlanTask(id=f"T{i}", agent=d, tool=READ_TOOLS[d], needs=["T1"], inputs={"day": "T1.date"})
                  for i, d in enumerate(domains, 2))
     tasks.append(PlanTask(id=f"T{len(tasks)+1}", agent="coordination", needs=[t.id for t in tasks]))
     return tasks
 
 
+def exchanges(report):
+    """Ordered logical calls, including the old single-call checkpoint format."""
+    if "exchanges" in report:
+        return report["exchanges"]
+    return [report] if "call" in report else []
+
+
 def public_result(report):
+    extras = {k: report[k] for k in ("messages", "tasks", "task", "truncated") if k in report}
     if "meeting" in report:
-        return dict(day=report["day"], date=report["meeting"]["date"], meeting=report["meeting"])
+        return dict(day=report["day"], date=report["meeting"]["date"], meeting=report["meeting"], **extras)
     if report["domain"] == "coordination":
         return dict(day=report["day"], text=report["text"])
-    data = dict(day=report["day"], events=report["events"])
-    if report["domain"] == "work":
+    data = dict(day=report["day"], events=report["events"], **extras)
+    if report["domain"] == "work" and "notices" in report:
+        data["notices"] = report["notices"]
+    elif report["domain"] == "work" and "content" in report:
         data["notices"] = json.loads(report["content"]).get("notices", [])
     return data
 
@@ -155,7 +174,7 @@ def task_job(task, reports, day, wave, *, may_propose):
         job["inputs"] = inputs
         if spec.agent == "coordination" and spec.inputs is None:
             # Preserve native tool receipts for full direct dependencies only.
-            job["receipts"] = [reports[k] for k in spec.needs if "call" in reports[k]
+            job["receipts"] = [reports[k] for k in spec.needs if exchanges(reports[k])
                                and "meeting" not in reports[k]]
     except (KeyError, IndexError, TypeError, ValueError):
         job["input_error"] = "上游没有提供所需的输入，未执行该任务"

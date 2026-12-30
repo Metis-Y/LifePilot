@@ -24,6 +24,6 @@ function onEnter(event) {
         <button class="primary send" aria-label="发送" :disabled="busy || !draft.trim()"><ArrowUp /></button>
       </div>
     </form>
-    <small>仅使用模拟数据，改期前会请你确认</small>
+    <small>使用模拟数据，修改待办或日历前会请你确认</small>
   </div>
 </template>

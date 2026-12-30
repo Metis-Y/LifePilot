@@ -34,6 +34,10 @@ class Planner(Model):
         return Report(text="已汇总")
 
     async def request_read(self, messages, tool, day, domain):
+        if messages[-1]["role"] == "tool":
+            return None
+        if isinstance(tool, list):
+            tool = tool[0]  # This stub asks for just the role's calendar.
         name = tool["function"]["name"]
         self.reads.append((name, day, messages[-1]["content"]))
         return dict(id="duplicate", name=name, args={"day": day})

@@ -1,5 +1,6 @@
 """One validated plan per request, executed in checkpointed LangGraph waves."""
 import asyncio
+import json
 import logging
 import re
 from datetime import date, timedelta
@@ -10,15 +11,17 @@ from langgraph.graph import StateGraph, START, END
 from langgraph.types import Command, Send, interrupt
 from pydantic import BaseModel, Field, TypeAdapter
 
+from .affairs import draft_todo
 from .checkpoints import checkpoints
 from .dag import leaves, merge_results, progress, ready
 from .memory import compact, native_messages, recall, save_memory
 from .model import Answer, CLOCK, DOMAINS, Model, PreferenceDecision, Report, Route, Shift
 from .planning import (COORDINATION_LABEL, NOTICE_TOOL, PlanTask, canonical_agent,
-                       meeting_plan, plan_for, task_job)
+                       exchanges, meeting_plan, plan_for, task_job)
+from .readers import MAX_READS, absorb, allowed_tools, authorize, demo_request, demo_step
 from .retry import MAX_ATTEMPTS, backoff, transient
 from .store import dump, uid
-from .tools import connect
+from .tools import READ_TOOLS, connect
 
 LABELS = {"work": "工作", "study": "学习", "life": "生活", "coordination": COORDINATION_LABEL}
 ROUTING = (
@@ -27,13 +30,19 @@ ROUTING = (
     "query 和 plan 都可用 tasks 描述最多 8 个任务，每项含唯一 id、agent、目标 goal、直接依赖 needs。"
     "允许跨天、重复角色、多个结果、协调后继续查询。只查需要的来源。无依赖的任务并行。"
     "work 可读 read_work（会议、消息）或 read_meeting_notices（按发布日读组会）。"
-    "study 用 read_courses，life 用 read_personal，coordination 不用工具，负责分析、权衡优先级与建议。"
+    "study 可查 read_courses，life 可查 read_personal，coordination 不用工具，负责分析、权衡优先级与建议。"
+    "工作与学习可用 search_messages 查邮件或通知。三个领域都可用 list_tasks 查任务和待办、get_task 查详情。"
+    "消息、竞赛、作业、实验、项目开发、待办用显式 tasks，填写 goal，省略 tool 允许该角色最多连续查三次。"
+    "指定 tool 表示只查这一项。需要传实际任务编号时引用 messages.0.task_id 或 tasks.0.id。"
+    "仅用户明确要求增删改待办或标记完成时，填写 todo（action=add/update/delete/complete），"
+    "指定领域、已有标题或任务编号及用户明确指定的变更。due_at 为 YYYY-MM-DD HH:MM。"
+    "从通知中提取时先查原文再核对关联任务和待办，未知标题及编号留空，系统会另外请用户确认。"
     "各查询每次读一天，任务 day 可覆盖默认日期。上下游通过 inputs 映射参数名到直接依赖的公开字段。"
     "所有结果提供 day，普通查询提供 events，工作查询还提供 notices，组会提供 meeting 和实际日期 date，"
     "协调结果提供 text。例：{\"day\":\"N.date\",\"topic\":\"A.events.0.title\",\"advice\":\"B.text\"}。"
     "引用任务 ID 本身表示完整公开结果。inputs 省略时协调任务读取直接依赖的公开结果，查询任务不带上游资料。"
     "只需等待时用空对象。day 只可指定常量或引用其中一种。多个最终结果由系统汇总。"
-    "简单同日请求也可只填 domains，表示查询这些领域，plan 简写还会协调这些查询结果。"
+    "仅简单同日日历请求可只填 domains，表示查询这些领域日历，plan 简写还会协调这些查询结果。"
     "全日协调考虑工作、学习与生活。提出改期前需查可编辑事件及相关约束。禁止直接执行写操作。"
 )
 MEMORY_NOTES = {
@@ -93,6 +102,8 @@ def demo_route(question, today, previous):
     if "组会" in question and "通知" in question:
         reads = [d for d in ("study", "work", "life") if d in domains]
         return Route(intent="plan", domains=domains, day=day, tasks=meeting_plan(reads or ["study", "work"]))
+    if request := demo_request(question, day, domains):
+        return Route.model_validate(request)
     adjust = re.search("协调|调整|规划|改期|安排一下|换个|重新安排", question)
     compare = re.search("冲突|重叠|撞[不没]?撞|撞时间", question)
     if adjust and len(dates) <= 1:
@@ -106,7 +117,8 @@ def demo_route(question, today, previous):
             stop = dates[i+1].start() if i+1 < len(dates) else len(question)
             clause = question[token.end():stop] if token else question
             for role in sources(clause) or domains:
-                tasks.append(PlanTask(id=f"T{len(tasks)+1}", agent=role, day=resolve(token[0]) if token else day))
+                tasks.append(PlanTask(id=f"T{len(tasks)+1}", agent=role, tool=READ_TOOLS[role],
+                                      day=resolve(token[0]) if token else day))
         if compare:
             tasks.append(PlanTask(id="Compare", agent="coordination", needs=[t.id for t in tasks]))
         return Route(intent="query", tasks=tasks, day=day)
@@ -121,7 +133,7 @@ def demo_plan(events, previous):
         return Answer(text="该日期没有可回放的会议，请试试演示日历中的其他日期。")
     if item["version"] or item["start_at"] != "15:00":
         return Answer(text="这一天没有待回放的改期示例。可查看日程，或选择另一场 15:00 的模拟会议。")
-    start, end = ("11:00", "11:45") if previous and previous["start"] == "16:00" else ("16:00", "16:45")
+    start, end = ("11:00", "11:45") if previous and previous.get("start") == "16:00" else ("16:00", "16:45")
     return Answer(text=f"模拟场景中，{item['title']}与下午的课程重叠。建议保留课程，把会议改到 {start}–{end}。请确认是否修改。",
                   change=Shift(event_id=item["id"], start=start, end=end))
 
@@ -306,9 +318,16 @@ class Run:
             return "select"
         tasks = ready(state["tasks"], state["reports"])
         outputs = leaves(state["tasks"])
-        return [Send("worker", task_job(t, state["reports"], state["route"]["day"], state["wave"],
-                                       may_propose=state["route"]["intent"] == "plan" and outputs == {t["id"]}))
-                for t in tasks] or "finish"
+        jobs = []
+        route = state["route"]
+        todo = route.get("todo")
+        for task in tasks:
+            job = task_job(task, state["reports"], route["day"], state["wave"],
+                           may_propose=not todo and route["intent"] == "plan" and outputs == {task["id"]})
+            if todo and task["agent"] == todo["domain"]:
+                job["todo"] = todo
+            jobs.append(Send("worker", job))
+        return jobs or "finish"
 
     def select(self, state):
         key, report = next((k, r) for k, r in state["reports"].items() if r["status"] == "waiting")
@@ -330,7 +349,7 @@ class Run:
         if job.get("input_error"):
             self.log("调度器", f"{key} · {job['input_error']}")
             return {"reports": {key: dict(report, status="failed", reason=job["input_error"])}}
-        if attempt > 1:
+        if previous.get("status") == "retry":
             await asyncio.sleep(backoff(attempt))
         if domain == "coordination":
             try:
@@ -340,32 +359,66 @@ class Run:
                 report.update(status="retry" if transient(exc) and attempt < MAX_ATTEMPTS else "failed",
                               reason="协调分析不可用")
             return {"reports": {key: report}}
-        # Pending Send payloads from before the task schema change may have no tool key.
-        tool = PlanTask.model_validate(task).tool
+        return {"reports": {key: await self.read_step(job, report)}}
+
+    async def choose_read(self, job, previous):
+        task, day = job["task"], job["day"]
+        prior = exchanges(previous)
+        if previous.get("pending_read"):
+            # Retry an already validated MCP call, not the model decision.
+            return previous["pending_read"]
+        if not self.model.name:
+            decision = demo_step(task, day, self.question, previous, job.get("todo"), job["inputs"])
+            if not decision:
+                return None
+            name, args = decision
+            return dict(name=name, args=args, id="demo_" + uid())
+        content = self.question
+        if task.get("goal") or job.get("inputs") or job.get("todo"):
+            content = dump(dict(question=self.question, goal=task.get("goal"), inputs=job.get("inputs"),
+                                todo=job.get("todo")))
+        messages = [{"role": "user", "content": content}]
+        for item in prior:
+            self.append_tools([item], messages)
+        tools = [self.call.schemas[name] for name in allowed_tools(task)]
+        return await self.model.request_read(messages, tools[0] if len(tools) == 1 else tools, day,
+                                             LABELS[task["agent"]])
+
+    async def read_step(self, job, report):
+        """One decision and at most one MCP call per checkpointed worker step."""
+        task, day, previous = job["task"], job["day"], job["previous"]
+        key, domain = task["id"], task["agent"]
         node = f"{LABELS[domain]} Agent · {key}"
-        args = {"day": day}
+        steps = list(exchanges(previous))
+        attempts = list(previous.get("reads", []))
+        report = {
+            **previous, **report, "events": previous.get("events", []), "exchanges": steps, "reads": attempts}
+        pending = None
         try:
-            if "call" in previous:
-                # An MCP timeout doesn't require paying for the same model decision twice.
-                report["call"] = previous["call"]
-            else:
-                call_id = "demo_" + uid()
-                if self.model.name:
-                    content = self.question
-                    if task.get("goal") or job.get("inputs"):
-                        content = dump(dict(question=self.question, goal=task.get("goal"), inputs=job.get("inputs")))
-                    call = await self.model.request_read(
-                        [{"role": "user", "content": content}], self.call.schemas[tool], day, LABELS[domain])
-                    if (call["name"] != tool or call["args"] != args
-                            or not isinstance(call["id"], str) or not call["id"].strip()):
-                        raise ValueError("工具或参数超出本轮授权范围")
-                    call_id = call["id"]
-                report["call"] = {"id": call_id, "type": "function",
-                                  "function": {"name": tool, "arguments": dump(args)}}
-            self.log(node, f"第 {attempt} 次读取 · {tool} · {day}")
-            report["read_waves"].append(job["wave"])
-            payload = await self.call(tool, args)
-            if tool == NOTICE_TOOL:
+            decision = await self.choose_read(job, previous)
+            if decision is None and steps:
+                report["attempt"] = previous["attempt"]
+                return report
+            if not decision or not isinstance(decision.get("id"), str) or not decision["id"].strip():
+                raise ValueError("无有效工具调用")
+            name, args = decision["name"], decision["args"]
+            actual = authorize(task, day, name, args)
+            fn = {"name": name, "arguments": dump(args)}
+            if any(s["call"]["function"]["name"] == name and
+                   json.loads(s["call"]["function"]["arguments"]) == args for s in steps):
+                self.log(node, "相同查询已有结果，停止重复读取")
+                report["attempt"] = previous["attempt"]
+                return report
+            count = await asyncio.to_thread(self.store.reserve_read, self.run_id, key, MAX_READS)
+            if count is None:
+                report.update(status="failed", reason="已用完本任务的查询次数")
+                return report
+            pending = dict(wave=previous.get("pending_wave", job["wave"]),
+                           call={"id": decision["id"], "type": "function", "function": fn})
+            self.log(node, f"第 {count} 次读取 · {name} · {day}")
+            attempts.append(dict(wave=job["wave"], name=name, args=args))
+            payload = await self.call(name, actual)
+            if name == NOTICE_TOOL:
                 choices = invitations(payload)
                 if not choices:
                     report.update(status="failed", reason="没有找到组会通知")
@@ -375,24 +428,24 @@ class Run:
                     report["meeting"] = choices[0]
                 self.log(node, f"找到 {len(choices)} 场组会")
             else:
-                items = payload["events"]
-                if not isinstance(items, list) or any(i["domain"] != domain or i["day"] != day for i in items):
-                    raise ValueError("日程不属于当前任务")
-                report["events"] = items
-                if not self.model.name:
-                    text = "\n".join(f"{i['start_at']}–{i['end_at']}  {i['title']} · {i['place']}" for i in items)
-                    if domain == "work" and re.search("飞书|消息", self.question):
-                        text += "\n" + "\n".join(payload["notices"])
-                    report["text"] = text or "没有记录"
-                self.log(node, f"已读取 {len(items)} 项日程")
-            report["content"] = dump(payload)
+                absorb(report, name, payload, self.question)
+                self.log(node, "已取得查询结果")
+                if not task.get("tool") and count < MAX_READS:
+                    report["status"] = "continue"
+            steps.append(dict(pending, content=dump(payload)))
+            report.pop("pending_read", None)
+            report.pop("pending_wave", None)
         except Exception as exc:
-            retry = transient(exc) and attempt < MAX_ATTEMPTS
+            retry = transient(exc) and report["attempt"] < MAX_ATTEMPTS and len(attempts) < MAX_READS
             self.log(node, ("稍后重试" if retry else "停止读取") + f"（{type(exc).__name__}）")
-            report.update(events=[], status="retry" if retry else "failed", content=dump({"error": "来源不可用"}))
+            report["status"] = "retry" if retry else "failed"
+            if pending and retry:
+                report.update(pending_read=decision, pending_wave=pending["wave"])
+            elif pending:
+                steps.append(dict(pending, content=dump({"error": "来源不可用"})))
             if isinstance(exc, PermissionError) or getattr(exc, "status_code", None) in (401, 403):
                 report["reason"] = "权限不足，请检查密钥或授权"
-        return {"reports": {key: report}}
+        return report
 
     def append_tools(self, reports, messages=None):
         # Join the parallel calls before mutating the shared array, never interleave a
@@ -417,8 +470,9 @@ class Run:
     def with_receipts(self, reports):
         """Build a private conversation per worker. Never mutate a sibling's prompt."""
         messages = list(self.messages)
-        for wave in sorted({r["wave"] for r in reports if "call" in r}):
-            self.append_tools([r for r in reports if r["wave"] == wave], messages)
+        steps = [step for r in reports for step in exchanges(r)]
+        for wave in sorted({s["wave"] for s in steps}):
+            self.append_tools([s for s in steps if s["wave"] == wave], messages)
         return messages
 
     async def summarize(self, route, reports, messages):
@@ -431,14 +485,15 @@ class Run:
         if failed:
             reasons = [r.get("reason", LABELS[r["domain"]] + "来源不可用") for r in failed]
             lines = ["、".join(reasons) + "。无法完整核对，本次不生成改动。"]
-            lines.extend(describe(r) for r in reports if r["status"] == "success")
+            lines.extend(describe(r) for r in reports if r["status"] == "success" or r.get("text"))
             return Answer(text="\n".join(lines)[:2400])
         if self.model.name:
             analyses = [r["text"] for r in reports if r["domain"] == "coordination"]
             selections = [r["meeting"] for r in reports if "meeting" in r]
             result = await self.model.ask(Report,
                 "根据本轮工具结果和分析回答用户的问题，保留对应的日期、时间和地点。"
-                "多天按日期分开列出，只采信已选定的组会。不臆造缺失事实，不声称已执行改动。",
+                "多天按日期分开列出，只采信已选定的组会。区分通知发布时间、任务截止时间和已加入的个人待办。"
+                "标明来源和不确定性，结果截断时提醒缩小范围。不臆造缺失事实，不声称已执行改动。",
                 {**self.request, "day": route.day, "analyses": analyses, "selections": selections},
                 messages=messages)
             return Answer(text=result.text)
@@ -489,14 +544,20 @@ class Run:
     def metadata(self, state, status):
         # Count MCP attempts from persisted worker results, including pre-crash attempts.
         calls = [{"name": "save_memory"}] if self.memory_write else []
-        reads = [(wave, r) for r in state["reports"].values() for wave in r.get("read_waves", [])]
-        for _, report in sorted(reads, key=lambda item: item[0]):
-            calls.append({"name": report["call"]["function"]["name"], "day": report["day"]})
+        reads = []
+        for report in state["reports"].values():
+            reads.extend(report.get("reads", []))
+            for wave in report.get("read_waves", []):
+                reads.append(dict(wave=wave, name=report["call"]["function"]["name"], args={"day": report["day"]}))
+        for read in sorted(reads, key=lambda r: r["wave"]):
+            calls.append({"name": read["name"], **read["args"]})
         tasks = progress(state["tasks"], state["reports"], final=status != "waiting")
         for task in tasks:
             task["agent"] = canonical_agent(task["agent"])
-            task["notice"] = task.get("notice", False) or task.get("tool") == NOTICE_TOOL
-            task["day"] = state["reports"].get(task["id"], {}).get("day")
+            report = state["reports"].get(task["id"], {})
+            task["notice"] = task.get("notice", False) or task.get("tool") == NOTICE_TOOL or "meeting" in report
+            task["day"] = report.get("day")
+            task["read_count"] = len(report.get("reads", []))
         recalled = {m["id"]: m for r in state["reports"].values() for m in r.get("memories", [])}
         meta = dict(run_id=self.run_id, status=status, tasks=tasks,
                     route=state["route"], trace=self.trace, calls=calls, memories=list(recalled.values()),
@@ -534,7 +595,10 @@ class Run:
         else:
             answer = await self.summarize(route, reports if failed else final,
                                           messages if len(final) == len(reports) else self.with_receipts(final))
-        self.log("Supervisor", "已停止执行" if failed else "等待你确认改期" if change else "完成")
+        if route.todo and not failed:
+            change, note = await asyncio.to_thread(draft_todo, self.store, route.todo, reports, route.day)
+            answer.text = answer.text[:2100] + "\n\n" + note
+        self.log("Supervisor", "已停止执行" if failed else "等待你确认变更" if change else "完成")
         meta = self.metadata(state, "failed" if failed else "completed")
         meta["route"] = route.model_dump()
         if len(meetings) == 1:

@@ -53,6 +53,7 @@ article{margin-bottom:24px}.user{text-align:right}.by{font-weight:650;margin-bot
 .tile small{display:flex;align-items:center;gap:4px;margin-top:4px;color:#67718b}.tile svg{width:13px;height:13px}
 .schedule>.plan{width:100%;padding:12px;margin:10px 0;background:#f5f4ff;color:var(--accent);font-weight:500}.schedule>.plan:hover{background:#eceaff}
 .trace{font-size:13px}.trace p,.schedule p,.other p,.modal p{color:#757d95;line-height:1.7;margin:6px 0 14px}
+.proposal .todo-review{margin:10px 0;line-height:1.65;overflow-wrap:anywhere}.todo-review+.actions{margin-top:16px}
 .plan-steps,.pending-run{border:1px solid var(--line);border-radius:16px;padding:16px;background:var(--wash);overflow-wrap:anywhere}
 .plan-steps{margin-bottom:24px}.plan-steps>div{display:grid;grid-template-columns:1fr auto;gap:2px 8px;margin-top:10px}
 .plan-steps small{grid-column:1/-1}.plan-steps .success{color:#167762}.plan-steps .waiting{color:var(--accent)}.plan-steps .failed,.plan-steps .blocked{color:#a04338}

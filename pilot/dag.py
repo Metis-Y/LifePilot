@@ -30,7 +30,7 @@ def ready(tasks, reports):
     """Return every eligible task, including any terminal ones, in plan order."""
     return [
         task for task in tasks
-        if reports.get(task["id"], {}).get("status") in (None, "retry")
+        if reports.get(task["id"], {}).get("status") in (None, "retry", "continue")
         and all(reports.get(dep, {}).get("status") == "success" for dep in task["needs"])
     ]
 

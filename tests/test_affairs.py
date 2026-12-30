@@ -1,0 +1,118 @@
+"""Local MCP boundaries. Each run uses an isolated SQLite store and no external model."""
+import json
+from datetime import date
+
+import pytest
+
+from pilot.affairs import get_task, list_tasks
+from pilot.graph import Run
+from pilot.model import Model, Report, Route
+from pilot.planning import PlanTask
+from pilot.readers import authorize
+from pilot.store import Store
+from pilot.tools import connect
+
+FIRST = date(2026, 11, 1)
+DAY = FIRST.isoformat()
+
+
+@pytest.fixture
+def store(tmp_path):
+    db = Store(tmp_path / "affairs.sqlite", first=FIRST)
+    with db.tx() as q:
+        q("INSERT INTO assignments(id,domain,title,source,due_at) VALUES(?,?,?,?,?)",
+          ("test-lab", "study", "接口实验", "课程平台", DAY + " 21:00"))
+        q("INSERT INTO inbox VALUES(?,?,?,?,?,?,?,?)",
+          ("test-note", "study", "校内邮件", "测试导师", "接口实验", "实验要求见附件", DAY + " 11:00", "test-lab"))
+    return db
+
+
+class Reader(Model):
+    def __init__(self):
+        super().__init__(False)
+        self.name = "local-stub"
+        self.count = len
+        self.steps = []
+
+    async def ask(self, schema, instruction, data, *, messages=None, **kwargs):
+        if schema is Route:
+            return Route(day=DAY, intent="query", tasks=[dict(id="read", agent="study", goal="查实验")])
+        assert schema is Report
+        return Report(text="已查询")
+
+    async def request_read(self, messages, tool, day, domain):
+        assert {t["function"]["name"] for t in tool} == {"read_courses", "search_messages", "list_tasks", "get_task"}
+        assert all("domain" not in t["function"]["parameters"]["properties"] for t in tool)
+        self.steps.append(messages)
+        if len(messages) == 1:
+            return dict(id="same", name="search_messages", args={"sender": "测试导师"})
+        if len(messages) == 3:
+            item = json.loads(messages[-1]["content"])["messages"][0]
+            return dict(id="same", name="get_task", args={"task_id": item["task_id"]})
+        return None
+
+
+@pytest.mark.asyncio
+async def test_follow_up_receipts_and_stop(store):
+    model = Reader()
+    out = await Run(store, "x", "实验截止时间", model=model, today=FIRST).execute()
+    assert out["meta"]["status"] == "completed"
+    assert [c["name"] for c in out["meta"]["calls"]] == ["search_messages", "get_task"]
+    assert json.loads(model.steps[-1][-1]["content"])["task"]["due_at"] == DAY + " 21:00"
+    saved = store.context("x")[1]
+    assert len({m["tool_call_id"] for m in saved if m["role"] == "tool"}) == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_consumes_same_three_call_budget(store, monkeypatch):
+    monkeypatch.setattr("pilot.graph.backoff", lambda _: 0)
+    attempts = []
+    model = Reader()
+    async with connect(store) as call:
+        async def flaky(name, args):
+            attempts.append(name)
+            if name == "get_task":
+                raise TimeoutError()
+            return await call(name, args)
+        flaky.schemas = call.schemas
+        out = await Run(store, "x", "实验要求", model=model, today=FIRST).execute(flaky)
+    assert attempts == ["search_messages", "get_task", "get_task"]
+    assert len(model.steps) == 2
+    assert "实验要求见附件" in out["reply"] and out["meta"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_role_scope_and_explicit_tool(store):
+    async with connect(store) as call:
+        assert (await call("get_task", {"domain": "work", "task_id": "test-lab"}))["task"] is None
+    with pytest.raises(ValueError):
+        PlanTask(id="T1", agent="life", tool="search_messages")
+    with pytest.raises(ValueError):
+        authorize({"agent": "study"}, DAY, "get_task", {"task_id": "x", "domain": "work"})
+    with pytest.raises(ValueError):
+        authorize({"agent": "study", "tool": "read_courses"}, DAY, "list_tasks", {"day": DAY})
+
+
+@pytest.mark.asyncio
+async def test_todo_needs_approval_and_rejects_stale_versions(store):
+    async def draft(thread, question):
+        result = await Run(store, thread, question, today=FIRST, model=Model(False)).execute()
+        return result["meta"]["proposal"]["id"]
+
+    question = "新建生活待办：预约体测"
+    first = await draft("x", question)
+    assert not list_tasks(store, "life", DAY, keyword="预约体测")["tasks"]
+    assert store.decide(first, False)["status"] == "cancelled"
+    assert store.decide(first, True)["status"] == "expired"
+    create = await draft("x", question)
+    assert store.decide(create, True)["status"] == "accepted"
+    assert store.decide(create, True)["status"] == "expired"
+    item, = list_tasks(store, "life", DAY, keyword="预约体测")["tasks"]
+    update = await draft("x", "修改待办：预约体测，高优先级")
+    stale = await draft("y", "删除待办：预约体测")
+    assert store.decide(update, True)["status"] == "accepted"
+    assert store.decide(stale, True)["status"] == "stale"
+    assert get_task(store, "life", item["id"])["task"]["priority"] == "高"
+    remove = await draft("x", "删除待办：预约体测")
+    assert store.decide(remove, True)["status"] == "accepted"
+    assert not list_tasks(store, "life", DAY, tracked_only=True, keyword="预约体测")["tasks"]

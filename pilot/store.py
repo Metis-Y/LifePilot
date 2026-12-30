@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from redis.exceptions import RedisError
 
+from . import affairs
 from .config import REDIS_PREFIX, connect_pg
 from .context_cache import ContextCache, Snapshot, validate_tool_links
 from .seed import fixtures
@@ -66,6 +67,7 @@ class Store:
                     today TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL, waiting TEXT)""",
                 """CREATE UNIQUE INDEX IF NOT EXISTS one_open_run ON task_runs(thread_id)
                    WHERE status IN ('running','waiting')""",
+                *affairs.DDL,
             ]:
                 q(statement)
             q("INSERT INTO instance VALUES ('cache_id',?) ON CONFLICT(name) DO NOTHING", (uid(),))
@@ -111,6 +113,14 @@ class Store:
     def rows(self, sql, args=()):
         with self.tx(write=False) as q:
             return [dict(row) for row in q(sql, args).fetchall()]
+
+    def reserve_read(self, run_id, task_id, limit):
+        # Reserve before MCP. Even a crash before the next checkpoint consumes this slot.
+        with self.tx() as q:
+            row = q("""INSERT INTO read_budgets(run_id,task_id,used) VALUES(?,?,1)
+                       ON CONFLICT(run_id,task_id) DO UPDATE SET used=read_budgets.used+1
+                       WHERE read_budgets.used < ? RETURNING used""", (run_id, task_id, limit)).fetchone()
+            return row["used"] if row else None
 
     def save_preference(self, body, embedding=None, *, replace=None):
         """Serialize short writes and compare the original text again after model review."""
@@ -179,6 +189,8 @@ class Store:
 
     def set_run_status(self, run_id, status, waiting=None):
         with self.tx() as q:
+            if status == "cancelled":
+                q("DELETE FROM read_budgets WHERE run_id=?", (run_id,))
             return q("""UPDATE task_runs SET status=?,waiting=?
                         WHERE id=? AND status IN ('running','waiting')""",
                      (status, dump(waiting) if waiting else None, run_id)).rowcount == 1
@@ -227,6 +239,7 @@ class Store:
                             (meta["status"], meta["run_id"], thread))
                 if not changed.rowcount:
                     return False
+                q("DELETE FROM read_budgets WHERE run_id=?", (meta["run_id"],))
             created = q("INSERT INTO threads(id,title) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
                         (thread, question[:28])).rowcount == 1
             if cursor:
@@ -261,7 +274,17 @@ class Store:
                 return {"status": "expired", "message": "方案已处理或被替换，请刷新会话。"}
             p = json.loads(row["payload"])
             message = "已取消，原日程保持不变。"
-            if accept:
+            if p.get("kind") == "todo":
+                message = "已取消，待办保持不变。"
+                if accept:
+                    if self.dsn:
+                        q("SELECT value FROM instance WHERE name='cache_id' FOR UPDATE")
+                    if affairs.apply_todo(q, p, uid()):
+                        message = f"已执行{p['label']}「{p['title']}」。"
+                    else:
+                        q("UPDATE proposals SET status='stale' WHERE id=?", (pid,))
+                        status, message = "stale", "待办已变化或已存在，请重新查询。"
+            elif accept:
                 updated = q("""UPDATE events SET start_at=?, end_at=?, version=version+1
                              WHERE id=? AND day=? AND version=? AND editable=1""",
                             (p["start"], p["end"], p["event_id"], p["day"], p["version"]))

@@ -14,7 +14,7 @@ const statuses = { pending: '待执行', success: '完成', waiting: '待选择'
         <span>{{ task.id }} · {{ task.notice ? '组会通知' : roles[task.agent] }}</span>
         <span :class="task.status">{{ statuses[task.status] }}</span>
         <small>{{ task.needs.length ? '依赖 ' + task.needs.join('、') : '可直接执行' }}
-          {{ task.day ? ' · ' + task.day : '' }}{{ task.attempt > 1 ? ' · 尝试 ' + task.attempt + ' 次' : '' }}</small>
+          {{ task.day ? ' · ' + task.day : '' }}{{ task.read_count ? ' · 调用 ' + task.read_count + ' 次' : '' }}</small>
       </div>
     </div>
     <div v-for="(entry, index) in activity.trace" :key="index" class="line">
