@@ -101,7 +101,14 @@ class Model:
             return len(text.encode("utf-8")) // 2
 
     async def _invoke(self, prompt, messages, tools=None):
-        chat = self.chat.bind_tools(tools) if tools else self.chat
+        deepseek = urlsplit(self.base).hostname == "api.deepseek.com"
+        chat = self.chat
+        if tools:
+            # One decision per worker step. Parallelism stays in the DAG.
+            chat = chat.bind_tools(tools, parallel_tool_calls=False if deepseek else None)
+        elif deepseek:
+            # A synthesis turn can see earlier tool receipts but must return a JSON object.
+            chat = chat.bind(response_format={"type": "json_object"})
         response = await chat.ainvoke([{"role": "system", "content": prompt}, *messages])
         info = response.usage_metadata
         if info and info.get("total_tokens"):

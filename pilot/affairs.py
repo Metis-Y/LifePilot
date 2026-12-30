@@ -38,6 +38,12 @@ class TodoRequest(BaseModel):
     priority: Priority | None = None
     minutes: int | None = Field(None, ge=0, le=10080)
 
+    @field_validator("title", mode="before")
+    @classmethod
+    def optional_title(cls, value):
+        # A notification may supply the actual title only after the first lookup.
+        return None if isinstance(value, str) and not value.strip() else value
+
     @field_validator("due_at")
     @classmethod
     def deadline(cls, value):

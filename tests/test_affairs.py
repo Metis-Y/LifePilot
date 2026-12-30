@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from pilot.affairs import get_task, list_tasks
+from pilot.affairs import TodoRequest, draft_todo, get_task, list_tasks
 from pilot.graph import Run
 from pilot.model import Model, Report, Route
 from pilot.planning import PlanTask
@@ -71,6 +71,14 @@ class Reader(Model):
             item = json.loads(messages[-1]["content"])["messages"][0]
             return dict(id="same", name="get_task", args={"task_id": item["task_id"]})
         return None
+
+
+def test_missing_title_cannot_create_a_blank_todo(store):
+    request = TodoRequest(action="add", domain="study", title="")
+    assert request.title is None
+    assert draft_todo(store, request, [], DAY)[0] is None
+    with pytest.raises(ValueError):
+        TodoRequest(action="update", domain="study", new_title="")
 
 
 @pytest.mark.asyncio

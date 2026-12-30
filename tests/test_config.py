@@ -1,14 +1,16 @@
 from datetime import date
+import json
 import os
 from unittest.mock import Mock
 
 import fakeredis
+import httpx
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 from redis.exceptions import ConnectionError
 
 from pilot.config import chat_ready, postgres_dsn, provider, redis_client
-from pilot.model import Model
+from pilot.model import Model, Report
 from pilot.store import Store
 
 
@@ -57,6 +59,34 @@ def test_name_only_keeps_offline_demo(monkeypatch):
     monkeypatch.setenv("PILOT_MODEL","deepseek-flash")
     assert not chat_ready() and not Model().name
     assert not Model(judge=True).name
+
+
+@pytest.mark.asyncio
+async def test_deepseek_tool_and_json_requests(monkeypatch):
+    monkeypatch.setenv("PILOT_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("PILOT_MODEL", "deepseek-flash")
+    requests = []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        message = {"role": "assistant", "content": '{"text":"ok"}'}
+        if "tools" in body:
+            message.update(content=None, tool_calls=[dict(
+                id="c1", type="function", function=dict(name="read_courses", arguments="{}"))])
+        return httpx.Response(200, json={
+            "id": "sample", "object": "chat.completion", "model": "deepseek-flash", "created": 0,
+            "choices": [{"index": 0, "finish_reason": "stop", "message": message}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        model = Model(http_client=client)
+        tool = {"type": "function", "function": {"name": "read_courses", "parameters": {"type": "object"}}}
+        await model.request_read([{"role": "user", "content": "查课表"}], tool, "2026-12-29", "学习")
+        assert (await model.ask(Report, "汇总", {})).text == "ok"
+    read, summary = requests
+    assert all(req["thinking"] == {"type": "disabled"} for req in requests)
+    assert read["parallel_tool_calls"] is False and "response_format" not in read
+    assert summary["response_format"] == {"type": "json_object"} and "tools" not in summary
 
 
 def test_cache_isolation_ttl_cache_hits_and_failure(tmp_path,monkeypatch):
