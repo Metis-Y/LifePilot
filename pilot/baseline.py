@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from .config import load_settings, setting
-from .evaluate import BASE, REVIEW_PROTOCOL, cases, evaluate_case, review_answer, summarize
+from .evaluate import BASE, REVIEW_PROTOCOL, SUITE_VERSION, apply_review, cases, evaluate_case, review_answer, summarize
 from .expanded import expanded_cases, install
 from .model import Model, non_thinking_options
 from .store import Store, dump
@@ -94,7 +94,8 @@ async def run_one(case, store, chat, judge):
             execute = evaluate_student if isinstance(case, StudentCase) else evaluate_case
             row = await execute(case, store, model, evidence=evidence)
         except Exception as exc:
-            row = dict(group=case.group, request=case.request, success=False, tools=False,
+            row = dict(group=case.group, request=case.request, success=False, facts_passed=False, tools=False,
+                       tool_count=len(evidence.get("calls", [])),
                        recall=0 if case.target else None, error=error_name(exc))
     totals = [r["tokens"] for r in audit["responses"]]
     row.update(tokens=sum(totals) if audit["sent"] == len(totals) and totals and None not in totals else None,
@@ -103,9 +104,9 @@ async def run_one(case, store, chat, judge):
         checks = {"sent": 0, "responses": []}
         async with checked_client(judge, checks) as client:
             try:
-                row["review"] = await review_answer(Model(judge=True, http_client=client), case, evidence)
+                apply_review(row, await review_answer(Model(judge=True, http_client=client), case, evidence))
             except Exception as exc:
-                row["review"] = {"error": error_name(exc)}
+                apply_review(row, {"error": error_name(exc)})
         row["judge_usage"] = checks
     return row
 
@@ -125,7 +126,7 @@ async def main(review=False, suite="baseline"):
     settings = dict(revision=revision, suite=suite, started=started, today=BASE.isoformat(), model=chat.name,
                     orchestration=setting("ORCHESTRATION", "planned"),
                     embedding=chat.embedding, judge=judge.name if judge else None, thinking=False,
-                    review_protocol=REVIEW_PROTOCOL if judge else None,
+                    suite_version=SUITE_VERSION, review_protocol=REVIEW_PROTOCOL if judge else None,
                     cases=[asdict(c) for c in picked])
     save(output / "manifest.json", settings)
     print(output, flush=True)

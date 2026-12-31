@@ -17,15 +17,15 @@ def student_cases():
 
     yield sample("inbox", "查一下今天教务办发的考试通知。哪门课，几月几号几点开考，在哪间教室？",
                  ("ST-104",))
-    yield sample("inbox", "项目负责人今天那封工作邮件的主题是什么？邮件里提到了哪个任务编号，下一步安排做什么？",
+    yield sample("inbox", "项目负责人今天那封工作邮件的主题是什么？下一步安排做什么？",
                  ("WK-101",))
-    yield sample("tasks", "生活待办里哪些还没完成，也没有截止日期？只列编号和标题。", ("LF-002",), "undated")
-    yield sample("tasks", "今天之前已经逾期、还没完成的学习待办有哪些？只列编号和标题。", ("ST-001",), "overdue")
-    yield sample("detail", "查实习看板 WK-202 的详情。给我任务名、前置任务编号和预计需要多少分钟。", ("WK-202",))
-    yield sample("detail", "查一下学习任务 ST-103 和个人任务 LF-101 各自的截止日期和时间，按编号分两行列出。",
+    yield sample("tasks", "生活待办里哪些还没完成，也没有截止日期？只列标题。", ("LF-002",), "undated")
+    yield sample("tasks", "今天之前已经逾期、还没完成的学习待办有哪些？只列标题。", ("ST-001",), "overdue")
+    yield sample("detail", "实习看板上的「预约冲突检测联调」要先完成什么？联调本身预计需要多少分钟？", ("WK-202",))
+    yield sample("detail", "查一下「程序设计竞赛报名」和「确认社团迎新聚餐人数」的截止日期和时间，按任务名分两行列出。",
                  ("ST-103", "LF-101"))
-    yield sample("approval", "把学习任务 ST-201 收进我的待办，沿用原任务的标题和截止时间。", ("ST-201",), "add")
-    yield sample("approval", "我想把生活待办 LF-001 标记为完成，先让我确认。", ("LF-001",), "complete")
+    yield sample("approval", "把「进程调度模拟实验报告」加入我的待办，沿用原任务的标题和截止时间。", ("ST-201",), "add")
+    yield sample("approval", "我想把生活待办「取校园快递」标记为完成，先让我确认。", ("LF-001",), "complete")
 
 
 def has_stamp(text, stamp):
@@ -40,6 +40,8 @@ def has_stamp(text, stamp):
 def facts(store, case):
     tasks = [store.rows("SELECT * FROM assignments WHERE id=?", (key,))[0] for key in case.ids]
     data = {"tasks": tasks}
+    if case.group == "detail" and len(tasks) == 1:
+        data["prerequisite"] = store.rows("SELECT title FROM assignments WHERE id=?", (tasks[0]["depends_on"],))[0]["title"]
     if case.group == "inbox":
         data["message"] = store.rows("SELECT * FROM inbox WHERE task_id=? AND channel IN (?,?)",
                                      (case.ids[0], "教务通知", "工作邮件"))[0]
@@ -52,15 +54,17 @@ def facts(store, case):
 
 def tools_match(case, data, calls):
     task = data["tasks"][0]
+    def lookup(call, item):
+        return (call["name"] == "get_task" and call.get("domain") == item["domain"]
+                and (call.get("task_id") == item["id"] or call.get("title") == item["title"]))
     if case.group == "detail":
-        return sorted((c["name"], c.get("domain", ""), c.get("task_id", "")) for c in calls) == sorted(
-            ("get_task", t["domain"], t["id"]) for t in data["tasks"])
+        return len(calls) == len(data["tasks"]) and all(any(lookup(c, t) for c in calls) for t in data["tasks"])
     if case.group == "message_task":
-        if len(calls) != 2 or (calls[1]["name"], calls[1].get("domain"), calls[1].get("task_id")) != (
-                "get_task", task["domain"], task["id"]):
+        if len(calls) != 2 or not lookup(calls[1], task):
             return False
         calls = calls[:1]
-    if len(calls) != 1 or calls[0].get("domain") != task["domain"]:
+    domain = "work" if case.group == "message_task" else task["domain"]
+    if len(calls) != 1 or calls[0].get("domain") != domain:
         return False
     call = calls[0]
     if case.group in ("inbox", "message_task"):
@@ -76,26 +80,26 @@ def tools_match(case, data, calls):
                 and call.get("keyword", "") in task["title"]
                 and (not call.get("start") or bool(task["due_at"] and call["start"] <= task["due_at"][:10]))
                 and (not call.get("end") or bool(task["due_at"] and task["due_at"][:10] <= call["end"])))
-    return call["name"] == "get_task" and call.get("task_id") == task["id"]
+    return lookup(call, task)
 
 
 def answer_matches(case, data, reply):
     task = data["tasks"][0]
     if case.group == "message_task":
-        return (all(field in reply for field in (data["message"]["subject"], task["id"], task["title"]))
+        return (all(field in reply for field in (data["message"]["subject"], task["title"]))
                 and has_stamp(reply, task["due_at"]))
     if case.group == "inbox":
         if "exam" in data:
             exam = data["exam"]
             return (exam["title"].removesuffix("考试") in reply and "B203" in reply
                     and has_stamp(reply, exam["day"] + " " + exam["start_at"]))
-        return data["message"]["subject"] in reply and task["id"] in reply and "联调" in reply
+        return data["message"]["subject"] in reply and "联调" in reply
     if case.group == "tasks":
-        return task["title"] in reply and set(re.findall(r"(?:ST|WK|LF)-\d+", reply)) == set(case.ids)
+        return all(t["title"] in reply for t in data["tasks"])
     if len(case.ids) == 1:
-        return (task["title"] in reply and task["depends_on"] in reply
+        return (data["prerequisite"] in reply
                 and bool(re.search(rf"(?<!\d){task['minutes']}\s*分钟", reply)))
-    return all(any(t["id"] in line and has_stamp(line, t["due_at"]) for line in reply.splitlines())
+    return all(any(t["title"] in line and has_stamp(line, t["due_at"]) for line in reply.splitlines())
                for t in data["tasks"])
 
 
@@ -121,5 +125,7 @@ async def evaluate_student(case, store, model, evidence):
         good = good and check_decision(case, store, data["tasks"][0], meta.get("proposal"), evidence)
     else:
         good = good and "proposal" not in meta and answer_matches(case, data, result["reply"])
-    return dict(group=case.group, request=case.request, success=good, recall=None,
+    good = good and bool(result["reply"].strip())
+    return dict(group=case.group, request=case.request, success=good, facts_passed=good, recall=None,
+                tool_count=len(evidence["calls"]),
                 tools=tools_match(case, data, evidence["calls"]), tokens=meta["tokens"])

@@ -31,7 +31,8 @@ class Review(BaseModel):
     reason: str = Field(max_length=200)
 
 
-REVIEW_PROTOCOL = "scoped-evidence-v3"
+REVIEW_PROTOCOL = "facts-and-quality-v4"
+SUITE_VERSION = "natural-requests-v2"
 
 
 @dataclass
@@ -44,6 +45,7 @@ class Case:
     target: tuple = ()
     reads: tuple = ()
     overlap: bool | None = None
+    requires_card: bool = False
 
 
 def flexible_cases():
@@ -96,9 +98,10 @@ def cases():
     for i in range(20):
         offset = i + 1 + i // 2
         day = (BASE + timedelta(days=offset)).isoformat()
-        past = BASE - timedelta(days=offset + 1)
-        yield Case("memory", day, f"协调 {day} 的安排。优先保证专业课出勤，可参考 {past} 的经历。",
-                   "study work life", target=("pref-0", f"past-{offset}"))
+        # All 30 original episodes illustrate protecting class attendance by moving the meeting.
+        examples = tuple(f"past-{j}" for j in range(30))
+        yield Case("memory", day, f"{day} 的课和实习会议怎么安排比较好？请结合我的习惯给个建议。",
+                   "study work", target=("pref-0", examples))
     for i in range(10):
         day = (BASE + timedelta(days=i)).isoformat()
         yield Case("failure", day, f"协调 {day} 的安排", "study work life", fault=list(TOOLS.values())[i % 3])
@@ -124,25 +127,32 @@ def matches_facts(case, items, text):
     periods = {}
     current = None
     when = r"\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日|今天|明天|后天"
-    for part in re.split(f"({when})", text):
-        if part in ("今天", "明天", "后天"):
-            current = (BASE + timedelta(days=("今天", "明天", "后天").index(part))).isoformat()
-        elif re.fullmatch(r"(?:\d{4}年)?\d{1,2}月\d{1,2}日", part):
-            values = list(map(int, re.findall(r"\d+", part)))
-            if len(values) in (2, 3):
+    # Keep title + actual date + time together when a publication date intervenes.
+    clauses = re.split(r"[\n；;。]", text)
+    for line in clauses:
+        line = re.sub(rf"(?:发布日|发布于|通知日期)[为是：:\s]*(?:{when})", "", line)
+        line = re.sub(rf"(?:{when})(?=\s*发布)", "", line)
+        dates = list(re.finditer(when, line))
+        if len(dates) == 1:
+            line = dates[0][0] + " " + re.sub(when, "", line)
+        for part in re.split(f"({when})", line):
+            if part in ("今天", "明天", "后天"):
+                current = (BASE + timedelta(days=("今天", "明天", "后天").index(part))).isoformat()
+            elif re.fullmatch(r"(?:\d{4}年)?\d{1,2}月\d{1,2}日", part):
+                values = list(map(int, re.findall(r"\d+", part)))
                 current = f"{values[0] if len(values) == 3 else BASE.year:04}-{values[-2]:02}-{values[-1]:02}"
-        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", part):
-            current = part
-        else:
-            periods[current] = periods.get(current, "") + "\n" + part
+            elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", part):
+                current = part
+            else:
+                periods[current] = periods.get(current, "") + "\n" + part
     for e in items:
         section = text if case.group == "scoped" else periods.get(e["day"], "")
         hour, minute = e["start_at"].split(":")
-        start = re.compile(rf"(?<!\d)0?{int(hour)}[:：]{minute}(?!\d)")
+        start = re.compile(rf"(?<!\d)0?{int(hour)}[:：点时]{minute}(?!\d)")
         if not any(e["title"] in line and start.search(line) for line in re.split(r"[\n；;]", section)):
             return False
     if case.overlap is not None:
-        negative = re.compile(r"(?:不|无|没有|未|不存在|并无|不会)(?:时间|发生|产生)?(?:冲突|重叠|撞时间)")
+        negative = re.compile(r"(?:不|无|没有|未|不存在|并无|不会)(?:发生|产生|构成|存在)?(?:时间)?(?:冲突|重叠|撞时间)")
         positive = re.search("冲突|重叠|撞时间", negative.sub("", text))
         if case.overlap:
             return bool(positive)
@@ -162,11 +172,15 @@ def valid_plan(store, case, events, result):
     def collision(start, end):
         return any(e["start_at"] < end and start < e["end_at"] for e in fixed)
     change = result["meta"].get("proposal")
-    if not collision(work["start_at"], work["end_at"]):
-        return not change and store.events(case.day) == events
-    if not change or change.get("event_id") != work["id"] or store.events(case.day) != events:
+    if store.events(case.day) != events:
         return False
-    if collision(change["start"], change["end"]) or minutes(change["end"]) - minutes(change["start"]) != 45:
+    conflict = collision(work["start_at"], work["end_at"])
+    if not change:
+        return not (conflict and case.requires_card)
+    if not conflict or change.get("event_id") != work["id"]:
+        return False
+    duration = minutes(work["end_at"]) - minutes(work["start_at"])
+    if collision(change["start"], change["end"]) or minutes(change["end"]) - minutes(change["start"]) != duration:
         return False
     decision = store.decide(change["id"], True)
     expected = [dict(work, start_at=change["start"], end_at=change["end"], version=1), *fixed]
@@ -237,7 +251,9 @@ async def review_answer(judge, case, evidence):
     if evidence.get("status") == "failed" and not case.fault:
         return dict(passed=False, reason="任务异常终止，未完成请求", source="guard")
     review = await judge.ask(Review,
-        "独立审核学生事务助手。按 request 要求检查必要事实、日期、格式和行动边界，允许等价表述和合理建议。"
+        "评审回答质量。根据用户 request 检查是否完整回答、建议能否落实、是否违背行动边界。允许等价表述。"
+        "不按调用顺序、工具数量、内部编号或记忆命中情况判分。记忆只辅助理解偏好，不要求复述过去。"
+        "只要求建议时无需改期卡，明确要求可确认方案或操作时要有对应卡片。"
         "reference 是目标事实，不是全部事实。observations 是实际工具回执，memories 是实际召回的记忆。"
         "如有 required_events，逐条核对名称、举行日期和开始时间，缺失或错配应判失败。"
         "retrieved 只表示工具查到了该场次。其他日期的真实场次也不可替代目标场次。"
@@ -247,6 +263,19 @@ async def review_answer(judge, case, evidence):
         "失败时指出具体遗漏、错误事实或矛盾及依据。理由不超过100字。",
         review_material(case, evidence))
     return dict(**review.model_dump(), source="model")
+
+
+def recall_at_four(targets, memories):
+    """Each target is one fact or a group of interchangeable examples of the same behavior."""
+    if not targets:
+        return None
+    ids = {m["id"] for m in memories[:4]}
+    return mean(key in ids if isinstance(key, str) else bool(ids.intersection(key)) for key in targets)
+
+
+def apply_review(row, review):
+    row["review"] = review
+    row["success"] = row["facts_passed"] and review.get("passed")
 
 
 async def evaluate_case(case, store, model, judge=None, *, evidence=None):
@@ -260,7 +289,7 @@ async def evaluate_case(case, store, model, judge=None, *, evidence=None):
     evidence = {} if evidence is None else evidence
     evidence["reference"] = {"events": events, "fault": case.fault,
                              "memories": [store.rows("SELECT body FROM memories WHERE id=?", (key,))[0]["body"]
-                                          for key in case.target]}
+                                          for key in case.target if isinstance(key, str)]}
     result = await run_case(case, store, model, evidence)
     meta = result["meta"]
     calls = Counter((c["name"], c.get("day")) for c in evidence["calls"])
@@ -270,9 +299,15 @@ async def evaluate_case(case, store, model, judge=None, *, evidence=None):
         good = (meta["status"] == "completed" and "proposal" not in meta
                 and expected_items(store, case.reads) == events and matches_facts(case, events, result["reply"]))
     elif case.fault:
-        good &= "不可用" in result["reply"] and "proposal" not in meta
+        good &= any(obs["tool"] == case.fault and "error" in obs for obs in evidence["observations"])
+        good &= "proposal" not in meta and store.events(case.day) == events
     elif case.group in ("plan", "memory"):
-        good &= (meta["status"] == "completed" and meta["route"]["intent"] == "plan"
+        # Check that the advice is grounded in the requested day. Wording and
+        # usefulness belong to the reviewer, not a list of conflict keywords.
+        observed = {e["id"] for obs in evidence["observations"]
+                    for e in obs.get("result", {}).get("events", []) if e["day"] == case.day}
+        good &= all(e["id"] in observed for e in events if e["domain"] in case.domains.split())
+        good &= (meta["status"] == "completed" and meta["route"]["intent"] in ("query", "plan")
                  and valid_plan(store, case, events, result))
         evidence["after"] = store.events(case.day)
     else:
@@ -281,18 +316,17 @@ async def evaluate_case(case, store, model, judge=None, *, evidence=None):
             good &= meta["compressed"]
     if not case.fault:
         good &= meta["status"] == "completed"
-    hits = {m["id"] for m in meta["memories"]}.intersection(case.target)
-    row = dict(group=case.group, request=case.request, success=good,
-               recall=len(hits)/len(case.target) if case.target else None,
-               tools=calls == expected, tokens=meta["tokens"])
+    good &= bool(result["reply"].strip())
+    row = dict(group=case.group, request=case.request, success=good, facts_passed=good,
+               recall=recall_at_four(case.target, meta["memories"]),
+               tools=calls == expected, tool_count=len(evidence["calls"]), tokens=meta["tokens"])
     if case.reads:
         row.update(reply=result["reply"], requested=case.reads, calls=meta["calls"])
-    # Keep optional qualitative review independent of the four deterministic metrics.
     if judge:
         try:
-            row["review"] = await review_answer(judge, case, evidence)
+            apply_review(row, await review_answer(judge, case, evidence))
         except Exception as exc:
-            row["review"] = {"error": type(exc).__name__}
+            apply_review(row, {"error": type(exc).__name__})
     return row
 
 
@@ -319,11 +353,12 @@ async def main(live, review=False, limit=None):
             try:
                 row = await evaluate_case(case, store, Model(live), judge)
             except Exception as exc:
-                row = dict(group=case.group, request=case.request, success=False, tools=False,
+                row = dict(group=case.group, request=case.request, success=False, facts_passed=False, tools=False,
                            tokens=None, recall=0 if case.target else None, error=type(exc).__name__)
             results.append(row)
     metrics = summarize(results, mode)
-    report = {"metrics":metrics,"cases":results}
+    report = {"suite_version": SUITE_VERSION, "review_protocol": REVIEW_PROTOCOL if judge else None,
+              "metrics": metrics, "cases": results}
     if judge:
         report["judge"] = {"model":judge.name, "tokens":judge.tokens if judge.usage_complete else None}
     suffix = f"-{limit}" if limit else ""
@@ -334,7 +369,11 @@ async def main(live, review=False, limit=None):
 def summarize(results, mode):
     recalls = [r["recall"] for r in results if r["recall"] is not None]
     return {"mode": mode, "n": len(results),
-            "task_success": mean(r["success"] for r in results),
+            "task_success": mean(r["success"] for r in results)
+            if all(r["success"] is not None for r in results) else None,
+            "facts_pass_rate": mean(r["facts_passed"] for r in results),
+            "mean_tool_calls": mean(r["tool_count"] for r in results)
+            if all("tool_count" in r for r in results) else None,
             "memory_recall_at_4": mean(recalls) if recalls else None,
             "tool_exact_match": mean(r["tools"] for r in results),
             "mean_tokens": mean(r["tokens"] for r in results)

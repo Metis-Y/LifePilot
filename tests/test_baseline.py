@@ -1,10 +1,13 @@
 """Offline checks for the sampling and scoring code. No chat or judge requests."""
+import re
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from pilot.baseline import BASE, sample, sample_store
-from pilot.evaluate import Review, cases, evaluate_case, expected_items, review_answer, review_material
+from pilot.evaluate import (Review, apply_review, cases, evaluate_case, expected_items, matches_facts,
+                            recall_at_four, review_answer, review_material, summarize, valid_plan)
 from pilot.expanded import expanded_cases
 from pilot.model import Model
 from pilot.store import Store
@@ -102,9 +105,11 @@ def test_expanded_suite_is_isolated_and_resolvable(tmp_path):
     assert len(extra.rows("SELECT DISTINCT body FROM memories")) == 150
     for case in new:
         if case.target:
-            prefs, past = [extra.rows("SELECT * FROM memories WHERE id=?", (key,))[0] for key in case.target]
-            assert prefs["kind"] == "semantic" and past["kind"] == "episodic"
-            assert past["body"][:10] in case.request
+            pref, examples = case.target
+            assert extra.rows("SELECT kind FROM memories WHERE id=?", (pref,))[0]["kind"] == "semantic"
+            for key in examples:
+                past, = extra.rows("SELECT * FROM memories WHERE id=?", (key,))
+                assert past["kind"] == "episodic" and past["body"][:10] not in case.request
             assert len(extra.events(case.day, "work")) == 1
         elif case.reads:
             items = expected_items(extra, case.reads)
@@ -129,10 +134,86 @@ def test_expanded_mail_needs_linked_deadline_and_correct_lookup_order(tmp_path):
         task, msg = data["tasks"][0], data["message"]
         assert msg["sender"] in case.request and task["id"] in msg["body"]
         assert task["due_at"] not in msg["body"]
-        calls = [dict(name="search_messages", domain=msg["domain"], sender=msg["sender"]),
+        calls = [dict(name="search_messages", domain="work", sender=msg["sender"]),
                  dict(name="get_task", domain=task["domain"], task_id=task["id"])]
         assert tools_match(case, data, calls)
         assert not tools_match(case, data, calls[::-1])
-        answer = " ".join([msg["subject"], task["id"], task["title"]])
+        answer = " ".join([msg["subject"], task["title"]])
         assert not answer_matches(case, data, answer)
         assert answer_matches(case, data, answer + " " + task["due_at"])
+
+
+def test_questions_name_tasks_and_recall_accepts_equivalent_examples():
+    for c in [*cases(), *sample(), *expanded_cases()]:
+        assert not re.search(r"(?:ST|WK|LF)-\d+|编号", c.request)
+        if c.target:
+            assert re.findall(r"\d{4}-\d{2}-\d{2}", c.request) == [c.day]
+            pref, examples = c.target
+            assert recall_at_four(c.target, [{"id": pref}, {"id": examples[-1]}]) == 1
+            assert recall_at_four(c.target, [{"id": e} for e in examples[:4]] + [{"id": pref}]) == .5
+
+
+def test_review_quality_and_tool_efficiency_are_independent():
+    row = dict(facts_passed=True, tools=False, tokens=110, tool_count=3, recall=0.0)
+    apply_review(row, {"passed": True})
+    assert row["success"]
+    apply_review(row, {"passed": False})
+    result = summarize([row], "model")
+    assert result["facts_pass_rate"] == 1 and result["task_success"] == 0
+    assert result["mean_tool_calls"] == 3
+    apply_review(row, {"error": "TimeoutError"})
+    assert summarize([row], "model")["task_success"] is None
+    row["facts_passed"] = False
+    apply_review(row, {"passed": True})
+    assert not row["success"]
+
+
+def test_card_only_required_on_explicit_request_when_conflicting(tmp_path):
+    store = Store(tmp_path / "schedule.db", first=BASE)
+    c = next(c for c in cases() if c.group == "memory")
+    result = {"meta": {}, "reply": "实习会议和课程冲突，建议把会议推迟到下课后。"}
+    assert valid_plan(store, c, store.events(c.day), result)
+    assert not valid_plan(store, replace(c, requires_card=True), store.events(c.day), result)
+
+
+@pytest.mark.asyncio
+async def test_advice_requires_current_facts_without_prescribing_words(tmp_path, monkeypatch):
+    case = next(c for c in cases() if c.group == "memory")
+    store = Store(tmp_path / "advice.db", first=BASE)
+    events = [e for e in store.events(case.day) if e["domain"] in ("work", "study")]
+
+    async def stub(case, store, model, evidence):
+        evidence.update(calls=[], observations=[{"result": {"events": events}}])
+        return {"meta": dict(status="completed", route=dict(day=case.day, intent="query"),
+                             memories=[], tokens=0), "reply": "先上课，下课后再参加会议。"}
+
+    monkeypatch.setattr("pilot.evaluate.run_case", stub)
+    assert (await evaluate_case(case, store, Model(False)))["facts_passed"]
+    events.clear()
+    assert not (await evaluate_case(case, store, Model(False)))["facts_passed"]
+
+
+def test_publication_date_does_not_override_actual_date(tmp_path):
+    c = next(c for c in expanded_cases() if c.group == "dependent" and not c.overlap)
+    store = sample_store(tmp_path / "schedule.db", "expanded")
+    events = expected_items(store, c.reads)
+    notice, item = events
+    answer = (f"{notice['title']}发布日 {c.reads[0][1]}，实际举行日 {notice['day']}，{notice['start_at']}。"
+              f"当天的{item['title']} {item['start_at']}。两项不构成冲突。")
+    assert matches_facts(c, events, answer)
+    assert not matches_facts(c, events, answer.replace(item["start_at"], "17:00"))
+
+
+def test_detail_questions_accept_title_lookups_and_require_actual_deadlines(tmp_path):
+    store = sample_store(tmp_path / "tasks.db", "expanded")
+    for case in (c for c in [*sample(), *expanded_cases()] if c.group == "detail"):
+        data = facts(store, case)
+        tasks = data["tasks"]
+        assert all(t["title"] in case.request for t in tasks)
+        assert tools_match(case, data, [dict(name="get_task", domain=t["domain"], title=t["title"]) for t in tasks])
+        if len(tasks) == 2:
+            reply = "\n".join(f"{t['title']} {t['due_at']}" for t in tasks)
+            assert answer_matches(case, data, reply)
+            assert not answer_matches(case, data, reply.replace(tasks[0]["due_at"], tasks[1]["due_at"]))
+        else:
+            assert answer_matches(case, data, f"先完成{data['prerequisite']}，预计{tasks[0]['minutes']}分钟。")

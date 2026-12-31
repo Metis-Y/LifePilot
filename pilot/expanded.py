@@ -113,11 +113,11 @@ def expanded_cases():
         (3, "小组汇报准备"), (8, "课后参加线上会"), (12, "考前复习"),
         (17, "项目演示和晚间约定"), (21, "实验设备核对"), (25, "实习会后的纪要"),
     ]):
-        past = 31 + i * len(HABITS) + i
+        examples = tuple(f"experience-{31 + j * len(HABITS) + i}" for j in range(len(EPISODES)))
         yield Case("memory", day(target),
-                   f"帮我协调 {day(target)} 的安排，考虑我对{context}的习惯，参考 {day(-past)} 的经历。"
-                   "如有冲突，给我一个可确认的会议改期方案，其他日程保留。",
-                   "study work life", target=(f"additional-pref-{i}", f"experience-{past}"))
+                   f"帮我协调 {day(target)} 的安排，给{context}留出合适的时间。"
+                   "如果有冲突，给我一个待确认的会议改期方案，其他日程保留。",
+                   "study work life", target=(f"additional-pref-{i}", examples), requires_card=True)
 
     for first, second, a, b in [(2, 8, "study", "study"), (4, 10, "life", "life"),
                                 (6, 16, "study", "life"), (12, 23, "study", "life")]:
@@ -134,16 +134,20 @@ def expanded_cases():
     for key, sender, _, _, _ in MAIL:
         source = "校内邮件" if key.startswith("ST") else "工作邮件"
         yield StudentCase("message_task", day(0),
-                          f"今天{sender}的{source}主题是什么？查一下关联任务，告诉我编号、任务名和截止日期时间。",
+                          f"今天{sender}的{source}主题是什么？关联的任务叫什么，哪天几点截止？",
                           "", ids=(key,))
+    titles = {row[0]: row[1] for row in TASKS}
     for key in ("ST-512", "WK-512"):
-        yield StudentCase("detail", day(0), f"查 {key} 的任务名、前置编号和预计耗时（分钟）。", "", ids=(key,))
+        topic = "实验课的" if key == "ST-512" else "实习项目的"
+        yield StudentCase("detail", day(0), f"{topic}「{titles[key]}」之前需要先完成什么？这项任务预计要几分钟？",
+                          "", ids=(key,))
     for a, b in (("LF-510", "ST-511"), ("WK-511", "LF-511")):
         yield StudentCase("detail", day(0),
-                          f"核对 {a} 和 {b} 的截止时间，按编号分两行写完整日期和时刻。", "", ids=(a, b))
+                          f"「{titles[a]}」和「{titles[b]}」分别哪天几点截止？按任务名称分两行列出。", "", ids=(a, b))
     for key in ("ST-513", "WK-513"):
-        yield StudentCase("approval", day(0), f"把已有任务 {key} 加入待办，保留原来的标题和期限，等我确认。",
+        topic = "课程平台上的" if key == "ST-513" else "实习看板上的"
+        yield StudentCase("approval", day(0), f"把{topic}「{titles[key]}」加入待办，保留原来的标题和期限，等我确认。",
                           "", ids=(key,), action="add")
     for key in ("LF-513", "LF-514"):
-        yield StudentCase("approval", day(0), f"准备把生活待办 {key} 标为完成，先给我确认。", "",
+        yield StudentCase("approval", day(0), f"帮我把生活待办「{titles[key]}」标记为完成，先给我确认。", "",
                           ids=(key,), action="complete")
