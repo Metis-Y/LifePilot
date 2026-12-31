@@ -38,6 +38,16 @@ def test_full_suite_has_no_overlap_or_fixture_leakage(tmp_path):
         assert len(db.rows("SELECT id FROM memories")) == memories
 
 
+def test_balanced_suite_retains_both_samples_and_adds_independent_regression_cases():
+    picked = suite_cases("balanced")
+    assert len(picked) == len({c.request for _, c in picked}) == 72
+    assert picked[:24] == suite_cases("baseline")
+    assert picked[48:] == suite_cases("expanded")
+    assert all(source == "regression" for source, c in picked[24:48])
+    assert {c.group for _, c in picked[24:48]} == {c.group for c in cases()}
+    assert {c.fault for _, c in picked if c.fault} == {"read_work", "read_courses", "read_personal"}
+
+
 def test_summarize_run_keeps_judge_tokens_separate_and_missing_usage_unknown():
     row = dict(success=True, facts_passed=True, recall=None, tools=True, tool_count=1, tokens=100,
                usage=dict(sent=1, responses=[dict(tokens=100)]),

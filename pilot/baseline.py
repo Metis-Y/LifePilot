@@ -26,13 +26,23 @@ SELECTION = {
     "scoped": (0,), "dependent": (1,),
 }
 
+# Additional coverage for the 72-case suite, disjoint from the fixed baseline.
+EXTRA = {
+    "single": (3, 10, 14), "cross": (0, 5, 10, 19), "plan": (1, 5, 9, 16, 23),
+    "memory": (3, 9, 16), "failure": (4, 8), "long": (2, 9), "multi_day": (0, 2),
+    "mixed": (0,), "scoped": (2,), "dependent": (0,),
+}
 
-def sample():
+
+def select_regression(selection):
     groups = defaultdict(list)
     for case in cases():
         groups[case.group].append(case)
-    fixed = [groups[group][i] for group, indices in SELECTION.items() for i in indices]
-    return fixed + list(student_cases())
+    return [groups[group][i] for group, indices in selection.items() for i in indices]
+
+
+def sample():
+    return select_regression(SELECTION) + list(student_cases())
 
 
 def suite_cases(suite):
@@ -41,6 +51,9 @@ def suite_cases(suite):
         return [("student" if isinstance(c, StudentCase) else "regression", c) for c in sample()]
     if suite == "expanded":
         return [("expanded", c) for c in expanded_cases()]
+    if suite == "balanced":
+        return (suite_cases("baseline") + [("regression", c) for c in select_regression(EXTRA)]
+                + suite_cases("expanded"))
     if suite != "all":
         raise ValueError("未知题集")
     return ([("regression", c) for c in cases()] + [("student", c) for c in student_cases()]
@@ -164,7 +177,7 @@ async def main(review=False, suite="baseline"):
         root = Path(tmp)
         # Expanded data includes every original memory. The UPDATE below only
         # matches rows already present in the individual case's own fixture.
-        vectors = await seed_vectors(root, chat, "expanded" if suite == "all" else suite)
+        vectors = await seed_vectors(root, chat, "expanded" if any(s == "expanded" for s, _ in picked) else "baseline")
 
         async def run(i, source, case):
             async with slots:
@@ -183,10 +196,11 @@ async def main(review=False, suite="baseline"):
     parts = defaultdict(list)
     for row in results:
         parts[row["collection"]].append(row)
-    if suite == "all":
+    if suite in ("all", "balanced"):
         # Report the same sample without paying for it twice.
         selected = {c.request for c in sample()}
         parts["baseline"] = [r for r in results if r["request"] in selected]
+        parts["additional"] = [r for r in parts["regression"] if r["request"] not in selected]
     breakdown = {key: summarize_run(rows) for key, rows in parts.items()}
     save(output / "report.json", dict(config=settings, metrics=metrics, breakdown=breakdown, cases=results))
     print(json.dumps(metrics, indent=2))
@@ -196,7 +210,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", action="store_true", required=True, help="Allow paid API requests")
     parser.add_argument("--judge", action="store_true", help="Request independent reviews, one per case")
-    parser.add_argument("--suite", choices=("baseline", "expanded", "all"), default="baseline",
-                        help="Run the baseline sample (24), expanded set (24) or all distinct cases (144)")
+    parser.add_argument("--suite", choices=("baseline", "expanded", "balanced", "all"), default="baseline",
+                        help="Run the baseline (24), expanded (24), balanced (72) or full (144) suite")
     args = parser.parse_args()
     asyncio.run(main(args.judge, args.suite))
