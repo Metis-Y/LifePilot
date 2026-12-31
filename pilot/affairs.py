@@ -65,8 +65,11 @@ def search_messages(store, domain, keyword="", sender="", start=None, end=None):
     if domain not in ("work", "study"):
         raise PermissionError("该角色无权查询消息")
     check_range(start, end)
-    sql = "SELECT * FROM inbox WHERE domain=?"
-    params = [domain]
+    # Historical inbox.domain identifies the linked task. Mail always belongs to work.
+    sql = """SELECT * FROM inbox WHERE
+             CASE WHEN channel LIKE ? OR LOWER(channel) IN ('email', 'mail') THEN 'work'
+                  ELSE domain END = ?"""
+    params = ["%邮件%", domain]
     for field, op, value in (("sent_at", ">=", start), ("sent_at", "<=", end and end + " 23:59"),
                              ("sender", "LIKE", sender and f"%{sender}%"),
                              ("(subject || ' ' || body)", "LIKE", keyword and f"%{keyword}%")):
@@ -74,6 +77,9 @@ def search_messages(store, domain, keyword="", sender="", start=None, end=None):
             sql += f" AND {field} {op} ?"
             params.append(value)
     rows = store.rows(sql + " ORDER BY sent_at DESC,id LIMIT 13", params)
+    for row in rows:
+        row["task_domain"] = row["domain"]
+        row["domain"] = domain
     return {"messages": rows[:12], "truncated": len(rows) > 12}
 
 
@@ -104,8 +110,14 @@ def list_tasks(store, domain, day, keyword="", status="open", tracked_only=False
     return {"tasks": rows[:20], "truncated": len(rows) > 20}
 
 
-def get_task(store, domain, task_id):
-    rows = store.rows("SELECT * FROM assignments WHERE domain=? AND id=?", (domain, task_id))
+def get_task(store, domain, task_id=None, title=None):
+    if bool(task_id) == bool(title):
+        raise ValueError("请提供一个任务名称或内部编号")
+    field = "id" if task_id else "title"
+    rows = store.rows(f"SELECT * FROM assignments WHERE domain=? AND {field}=? LIMIT 2",
+                      (domain, task_id or title))
+    if len(rows) > 1:
+        return {"task": None, "reason": "存在同名任务，请补充来源或截止时间", "ambiguous": True}
     if not rows:
         return {"task": None, "reason": "当前领域没有找到该事项"}
     task = rows[0]
@@ -137,7 +149,7 @@ def draft_todo(store, request, reports, day):
                 continue
             matches[t["id"]] = t
     if len(matches) > 1:
-        return None, "匹配到多项任务，请用任务编号指定其中一项。"
+        return None, "匹配到多项任务，请补充任务名称、来源或截止时间。"
     previous = None
     if matches:
         key = next(iter(matches))

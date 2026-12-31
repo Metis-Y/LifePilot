@@ -35,7 +35,7 @@ ROUTING = (
     "允许跨天、重复角色、多个结果、协调后继续查询。只查需要的来源。无依赖的任务并行。"
     "work 可读 read_work（会议、消息）或 read_meeting_notices（按发布日读组会）。"
     "study 可查 read_courses，life 可查 read_personal，coordination 不用工具，负责分析、权衡优先级与建议。"
-    "工作与学习可用 search_messages 查邮件或通知。三个领域都可用 list_tasks 查任务和待办、get_task 查详情。"
+    "work 用 search_messages 查全部邮件，study 只查教学通知。各角色用 list_tasks 查任务、get_task 按标题或编号查详情。"
     "消息、竞赛、作业、实验、项目开发、待办用显式 tasks，填写 goal，省略 tool 允许该角色最多连续查三次。"
     "指定 tool 表示只查这一项。需要传实际任务编号时引用 messages.0.task_id 或 tasks.0.id。"
     "仅用户明确要求增删改待办或标记完成时，填写 todo（action=add/update/delete/complete），"

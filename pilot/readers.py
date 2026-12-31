@@ -13,7 +13,7 @@ TASK_KEY = re.compile(r"(?<![a-z0-9])(?:(?:ST|WK|LF)-\d+|[a-f0-9]{32})(?![a-z0-9
 ARGUMENTS = {
     "search_messages": {"sender", "keyword", "start", "end"},
     "list_tasks": {"day", "keyword", "start", "end", "status", "tracked_only"},
-    "get_task": {"task_id"},
+    "get_task": {"task_id", "title"},
 }
 
 
@@ -45,11 +45,13 @@ def authorize(task, day, name, args, *, fixed_day=True):
         raise ReadValidationError(f"{name} 缺少查询日期 day")
     if "day" in fields and fixed_day and args["day"] != day:
         raise ReadValidationError("日期与计划不符")
-    for key in ("task_id", "keyword", "sender"):
+    if name == "get_task":
+        args = {k: v.strip() if isinstance(v, str) else v for k, v in args.items() if v is not None}
+    for key in ("task_id", "title", "keyword", "sender"):
         if key in args and (not isinstance(args[key], str) or len(args[key]) > 120):
             raise ReadValidationError(f"{name} 无效的查询条件，{key} 须为 120 字以内的字符串")
-    if name == "get_task" and not args.get("task_id", "").strip():
-        raise ReadValidationError("get_task 缺少任务编号 task_id")
+    if name == "get_task" and (len(args) != 1 or not all(args.values())):
+        raise ReadValidationError("get_task 请指定完整任务名称 title 或已知 task_id，二选一")
     if args.get("status", "open") not in ("open", "done", "all", "undated", "overdue"):
         raise ReadValidationError("list_tasks 未知的待办状态，status 只接受 open/done/all/undated/overdue")
     if "tracked_only" in args and type(args["tracked_only"]) is not bool:
@@ -158,7 +160,7 @@ def describe_items(report, question):
     if "task" in report:
         t = report["task"]
         if not t:
-            lines.append("在本领域未查到该编号")
+            lines.append("没有唯一匹配的任务，请核对名称或来源")
         else:
             tracked = "已加入待办" if t["tracked"] else "未加入待办"
             lines.append(f"{t['id']} · {describe_task(t)}\n{t['source']} · {tracked}\n{t['details'] or ''}")
@@ -182,7 +184,10 @@ def demo_request(question, day, domains):
         return None
     if re.search("(?<!实习)导师|实验|竞赛|比赛|考试|作业", question) and "study" not in domains:
         domains.append("study")
-    if re.search("邮件|项目|实习|联调", question) and "work" not in domains and "study" not in domains:
+    academic_mail = re.search("校内邮件|(?<!实习)导师.*实验", question)
+    if academic_mail and "study" not in domains:
+        domains.append("study")
+    if re.search("项目|实习|联调", question) and "work" not in domains and "study" not in domains:
         domains.append("work")
     if number and "-" in number:
         domains = [{"ST": "study", "WK": "work", "LF": "life"}[number[:2]]]
@@ -193,14 +198,21 @@ def demo_request(question, day, domains):
             ("update", "修改待办|更新待办"), ("add", "新建|新增|添加|加入|加到|加进|记到")
         ] if re.search(pattern, question)), None)
         if action:
-            title = re.search(r"待办[：:]\s*([^，,\n]+)", question)
+            title = re.search(r"待办[：:]\s*([^，,\n]+)|「([^」]+)」", question)
             target = domains[0] if domains else "life"
             priority = re.search(r"([高中低])优先级", question)
             due = re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", question)
-            todo = TodoRequest(domain=target, action=action, title=title[1].strip() if title else None,
+            todo = TodoRequest(domain=target, action=action, title=title[title.lastindex].strip() if title else None,
                                task_id=number, priority=priority[1] if priority else None,
                                due_at=due[0] if due else None)
             domains = [target]
+    if academic_mail or "邮件" in question:
+        tasks = [PlanTask(id="Mail", agent="work", tool="search_messages", goal=question[:300])]
+        if todo or re.search("截止|要求|详情|什么时候交|何时交|期限", question):
+            tasks.append(PlanTask(id="Linked", agent="study" if academic_mail else "work",
+                                  needs=["Mail"], inputs={"task_id": "Mail.messages.0.task_id"},
+                                  tool="get_task", goal="核对关联任务详情"))
+        return dict(intent="query", day=day, tasks=tasks, todo=todo)
     tasks = [PlanTask(id=f"T{i}", agent=d, goal=question[:300])
              for i, d in enumerate(domains or list(READ_TOOLS), 1)]
     return dict(intent="query", day=day, tasks=tasks, todo=todo)
@@ -217,12 +229,18 @@ def demo_step(task, day, question, previous, todo, inputs):
     number = inputs.get("task_id") or demo_task_id(question) or (todo or {}).get("task_id")
     if fixed == "get_task" or number:
         return "get_task", {"task_id": number}
+    if fixed != "search_messages":
+        titles = re.findall("「([^」]+)」", question)
+        if titles and not (todo and todo["action"] == "add" and "新建" in question):
+            return "get_task", {"title": titles[0]}
     topic = next((item for item in ("实验", "竞赛", "考试", "联调", "项目", "聚餐", "运动", "作业")
                   if item in question), "")
     exam_time = "考试" in question and not re.search("待办|复习|任务", question)
     if role != "life" and (fixed == "search_messages" or re.search("导师|邮件|通知", question) or exam_time):
         if "messages" not in previous:
-            return "search_messages", dict(keyword=topic, sender="导师" if "导师" in question else "", end=day)
+            sender = re.search("今天(.+?)的(?:校内|工作)邮件", question)
+            return "search_messages", dict(keyword="" if sender else topic,
+                                           sender=sender[1] if sender else "导师" if "导师" in question else "", end=day)
         if not previous["messages"]:
             return None
         link = previous["messages"][0].get("task_id")

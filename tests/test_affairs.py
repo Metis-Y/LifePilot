@@ -27,7 +27,8 @@ async def test_student_message_to_todo_survives_restart(tmp_path):
                           WHERE t.depends_on IS NOT NULL AND p.id IS NULL""")
     question = "导师最近布置的实验什么时候交？如果还没记，帮我加到待办"
     out = await Run(db, "x", question, today=FIRST, model=Model(False)).execute()
-    assert [c["name"] for c in out["meta"]["calls"]] == ["search_messages", "get_task", "list_tasks"]
+    assert [c["name"] for c in out["meta"]["calls"]] == ["search_messages", "get_task"]
+    assert [t["agent"] for t in out["meta"]["tasks"]] == ["work", "study"]
     proposal = out["meta"]["proposal"]
     assert proposal["task_id"] == "ST-101" and "2026-11-04 21:00" in proposal["after"]
     assert get_task(db, "study", "ST-101")["task"]["tracked"] == 0
@@ -44,7 +45,7 @@ def store(tmp_path):
         q("INSERT INTO assignments(id,domain,title,source,due_at) VALUES(?,?,?,?,?)",
           ("test-lab", "study", "接口实验", "课程平台", DAY + " 21:00"))
         q("INSERT INTO inbox VALUES(?,?,?,?,?,?,?,?)",
-          ("test-note", "study", "校内邮件", "测试导师", "接口实验", "实验要求见附件", DAY + " 11:00", "test-lab"))
+          ("test-note", "study", "课程通知", "测试导师", "接口实验", "实验要求见附件", DAY + " 11:00", "test-lab"))
     return db
 
 
@@ -120,6 +121,29 @@ async def test_role_scope_and_explicit_tool(store):
         authorize({"agent": "study"}, DAY, "get_task", {"task_id": "x", "domain": "work"})
     with pytest.raises(ValueError):
         authorize({"agent": "study", "tool": "read_courses"}, DAY, "list_tasks", {"day": DAY})
+
+
+@pytest.mark.asyncio
+async def test_mailbox_owner_is_separate_from_the_linked_task(store):
+    async with connect(store) as call:
+        args = dict(sender="周导师", end=DAY)
+        assert not (await call("search_messages", dict(domain="study", **args)))["messages"]
+        msg, = (await call("search_messages", dict(domain="work", **args)))["messages"]
+        assert (msg["domain"], msg["task_domain"]) == ("work", "study")
+        assert not (await call("get_task", dict(domain="work", task_id=msg["task_id"])))["task"]
+        assert (await call("get_task", dict(domain="study", task_id=msg["task_id"])))["task"]
+        assert not (await call("search_messages", dict(domain="work", sender="测试导师")))["messages"]
+
+
+def test_exact_task_name_respects_ownership_and_ambiguity(store):
+    assert get_task(store, "study", title="接口实验")["task"]["id"] == "test-lab"
+    assert not get_task(store, "work", title="接口实验")["task"]
+    with store.tx() as q:
+        q("INSERT INTO assignments(id,domain,title,source) VALUES(?,?,?,?)",
+          ("another", "study", "接口实验", "另一门课"))
+    assert get_task(store, "study", title="接口实验")["ambiguous"]
+    with pytest.raises(ValueError):
+        authorize({"agent": "study"}, DAY, "get_task", {"title": "接口实验", "task_id": "another"})
 
 
 @pytest.mark.asyncio

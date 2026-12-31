@@ -26,7 +26,7 @@ EXPORTS = {
     None: {"day", "text"},
 }
 TASK_FIELDS = {"id", "domain", "title", "source", "due_at", "priority", "status", "tracked", "minutes"}
-MESSAGE_FIELDS = {"id", "domain", "sender", "subject", "channel", "sent_at", "body", "task_id"}
+MESSAGE_FIELDS = {"id", "domain", "sender", "subject", "channel", "sent_at", "body", "task_id", "task_domain"}
 MEETING_FIELDS = {"id", "title", "date", "start", "end"}
 EVENT_FIELDS = {"id", "domain", "day", "title", "start_at", "end_at", "place", "editable", "version"}
 

@@ -66,8 +66,8 @@ class Delegate(Model):
             return None
         if request["todo"]:
             return action("get_task", task_id=request["todo"]["task_id"])
-        if "导师" in goal:
-            return action("search_messages", sender="周导师")
+        if "助教" in goal:
+            return action("search_messages", sender="数据库助教")
         date_match = re.search(r"\d{4}-\d{2}-\d{2}", goal)
         selected = date_match[0] if date_match else request["today"]
         name = {"工作": "read_work", "学习": "read_courses", "生活": "read_personal"}[domain]
@@ -153,9 +153,9 @@ async def test_date_only_run_does_not_inject_real_clock(db):
 @pytest.mark.asyncio
 async def test_parallel_reads_then_dependent_lookup_share_one_turn(db):
     model = BatchReader(
-        [action("search_messages", sender="周导师"), action("read_courses", day=DAY),
-         action("search_messages", sender="周导师", end=DAY)],
-        [action("read_courses", day=DAY), action("get_task", task_id="ST-101")])
+        [action("search_messages", sender="数据库助教"), action("read_courses", day=DAY),
+         action("search_messages", sender="数据库助教", end=DAY)],
+        [action("read_courses", day=DAY), action("get_task", task_id="ST-102")])
     barrier = asyncio.Barrier(2)
     calendar_done = asyncio.Event()
     async with connect(db) as call:
@@ -165,7 +165,7 @@ async def test_parallel_reads_then_dependent_lookup_share_one_turn(db):
                 return await call(name, args)
             await asyncio.wait_for(barrier.wait(), 2)
             if name == "search_messages":
-                assert args == {"domain": "study", "sender": "周导师", "end": DAY}
+                assert args == {"domain": "study", "sender": "数据库助教", "end": DAY}
                 await asyncio.wait_for(calendar_done.wait(), 2)
             payload = await call(name, args)
             if name == "read_courses":
@@ -180,9 +180,9 @@ async def test_parallel_reads_then_dependent_lookup_share_one_turn(db):
     assert json.loads(user["content"])["remaining_reads"] == 1
     assert first["tool_call_id"] != second["tool_call_id"]
     assert [c["id"] for c in assistant["tool_calls"]] == [first["tool_call_id"], second["tool_call_id"]]
-    assert json.loads(first["content"])["messages"][0]["task_id"] == "ST-101"
+    assert json.loads(first["content"])["messages"][0]["task_id"] == "ST-102"
     assert json.loads(second["content"])["events"]
-    assert model.observed[-1][0]["task"]["id"] == "ST-101"
+    assert model.observed[-1][0]["task"]["id"] == "ST-102"
     history = db.context("x")[1]
     assert [len(m["tool_calls"]) for m in history if "tool_calls" in m] == [2, 1]
 
@@ -396,9 +396,9 @@ async def test_reusing_a_role_only_skips_verification_for_an_already_seen_todo(d
     assert db.rows("SELECT status,version FROM assignments WHERE id='LF-001'") == [
         {"status": "done", "version": 1}]
 
-    model = Delegate([read("study", "查周导师实验的截止时间")],
-                     [action("propose_todo", domain="study", task_id="ST-101", action="add")])
-    out = await Run(db, "y", "查实验后加入待办", model=model, today=FIRST, strategy="direct").execute()
+    model = Delegate([read("study", "查数据库助教作业的截止时间")],
+                     [action("propose_todo", domain="study", task_id="ST-102", action="complete")])
+    out = await Run(db, "y", "查作业后标记完成", model=model, today=FIRST, strategy="direct").execute()
     assert [c["name"] for c in out["meta"]["calls"]] == ["search_messages", "get_task"]
     assert out["meta"]["proposal"]["status"] == "pending"
 
@@ -435,12 +435,12 @@ async def test_direct_bounds_and_permissions(db):
 
 @pytest.mark.asyncio
 async def test_specialist_uses_its_own_receipt_before_returning(db):
-    model = Delegate([read("study", "查周导师实验的截止时间")], [])
-    out = await Run(db, "x", "实验什么时候交？", model=model, today=FIRST, strategy="direct").execute()
+    model = Delegate([read("study", "查数据库助教作业的截止时间")], [])
+    out = await Run(db, "x", "作业什么时候交？", model=model, today=FIRST, strategy="direct").execute()
     assert out["meta"]["calls"] == [
-        {"name": "search_messages", "sender": "周导师"}, {"name": "get_task", "task_id": "ST-101"}]
+        {"name": "search_messages", "sender": "数据库助教"}, {"name": "get_task", "task_id": "ST-102"}]
     assert len(model.observed) == 2
-    assert model.observed[1][0]["task"]["due_at"] == "2026-11-04 21:00"
+    assert model.observed[1][0]["task"]["due_at"] == "2026-11-03 22:00"
     assert len(model.reads) == 3 and len(out["meta"]["tasks"]) == 1
 
 

@@ -38,7 +38,7 @@ def server_for(store, approval=False, *, memory=None):
     @server.tool()
     async def search_messages(domain: Literal["work", "study"], keyword: str = "", sender: str = "",
                               start: str | None = None, end: str | None = None) -> dict[str, Any]:
-        """查邮件或通知原文。sender 匹配发件人，keyword 匹配主题或正文，start/end 筛选发布日期。"""
+        """工作查全部邮件和工作消息，学习只查非邮件通知。发件人用 sender，主题正文用 keyword，日期用 start/end。"""
         return await asyncio.to_thread(affairs.search_messages, store, domain, keyword, sender, start, end)
 
     @server.tool()
@@ -50,9 +50,10 @@ def server_for(store, approval=False, *, memory=None):
                                        tracked_only, start, end)
 
     @server.tool()
-    async def get_task(domain: affairs.Domain, task_id: str) -> dict[str, Any]:
-        """已知本领域任务编号时查要求、依赖、预计耗时和截止时间。仅供核实与安排进度。"""
-        return await asyncio.to_thread(affairs.get_task, store, domain, task_id)
+    async def get_task(domain: affairs.Domain, task_id: str | None = None,
+                       title: str | None = None) -> dict[str, Any]:
+        """按完整任务名 title 或已知 task_id 查详情和截止时间。二选一。名称不完整时先用 list_tasks。"""
+        return await asyncio.to_thread(affairs.get_task, store, domain, task_id, title)
 
     @server.tool()
     async def read_meeting_notices(day: str) -> dict[str, Any]:
