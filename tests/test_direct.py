@@ -583,6 +583,43 @@ async def test_reader_rejects_invalid_decisions_before_mcp(db, decision, reason)
 
 
 @pytest.mark.asyncio
+async def test_empty_read_is_scoped_and_rephrasing_does_not_repeat_mcp(db):
+    model = BatchReader([action("get_task", task_id="missing")], [action("get_task", task_id="missing")])
+    model.turns = iter([[read("study", "查实验")], [read("study", "再查实验截止时间")]])
+    out = await Run(db, "x", "查实验截止时间", model=model, today=FIRST, strategy="direct").execute()
+    assert len(model.reads) == 2 and len(out["meta"]["calls"]) == 1
+    assert model.observed[1][0]["missing"] == [dict(tool="get_task", domain="study",
+        args={"task_id": "missing"}, reason="当前领域没有找到该事项")]
+    assert sum(m["role"] == "tool" for m in db.context("x")[1]) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_duplicate_is_coalesced_but_different_domains_and_runs_are_independent(db):
+    class SameSearch(Delegate):
+        async def request_read(self, messages, *args):
+            return action("list_tasks", day=DAY, keyword="不存在的条件")
+
+    for thread in ("first", "second"):
+        model = SameSearch([read("life", "查生活"), read("life", "查活动"), read("study", "查课程")], [])
+        out = await Run(db, thread, "核对待办", model=model, today=FIRST, strategy="direct").execute()
+        assert len(out["meta"]["calls"]) == 2
+        assert sorted(item["missing"][0]["domain"] for item in model.observed[1]) == ["life", "life", "study"]
+
+
+@pytest.mark.asyncio
+async def test_supervisor_can_finish_without_another_synthesis_call(db):
+    class Final(Delegate):
+        async def delegate(self, prompt, messages, tools):
+            calls, _ = await super().delegate(prompt, messages, tools)
+            return calls, "今天有迭代复盘。"
+
+    model = Final([read("work", "查今天会议")], [])
+    result = await Run(db, "x", "查会议", model=model, today=FIRST, strategy="direct").execute()
+    assert not model.inputs and result["reply"] == "今天有迭代复盘。"
+    assert "notices" not in model.observed[1][0]
+
+
+@pytest.mark.asyncio
 async def test_direct_mixed_memory_and_read(db):
     model = Delegate([action("save_memory", content="周二晚上只看书"), read("study", "查今天课表")], [])
     result = await Run(db, "x", "周二晚上只看书，查一下课表", model=model, today=FIRST,

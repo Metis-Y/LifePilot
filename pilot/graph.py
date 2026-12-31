@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import re
+from contextlib import AsyncExitStack
 from datetime import date, datetime, timedelta
 from time import perf_counter
 from typing import Annotated, TypedDict
@@ -20,7 +21,8 @@ from .model import Answer, CLOCK, DOMAINS, Model, PreferenceDecision, Preference
 from .orchestration import SCOPE, STRATEGIES
 from .planning import (COORDINATION_LABEL, NOTICE_TOOL, PlanTask, calendar_days, canonical_agent,
                        exchanges, meeting_plan, needs_single_result, task_job)
-from .readers import MAX_READS, ReadValidationError, absorb, allowed_tools, demo_request, demo_step, prepare_reads
+from .readers import (MAX_READS, ReadValidationError, absorb, allowed_tools, demo_request, demo_step,
+                      empty_read, prepare_reads, read_key)
 from .retry import CallValidationError, MAX_ATTEMPTS, backoff, schema_error, transient
 from .store import dump, uid
 from .tools import READ_TOOLS, connect
@@ -64,6 +66,7 @@ class State(TypedDict, total=False):
     batches: list
     route: dict
     invalid_plan: bool
+    direct_reply: str | None
     tasks: list[dict]
     session: dict
     metrics: dict
@@ -215,6 +218,8 @@ class Run:
             self.clock["now"] = now.isoformat(timespec="seconds")
         self.emit = emit
         self.trace = []
+        self.read_cache = {}
+        self.read_locks = {}
         self.memory_write = None
         self.start = perf_counter()
         self.summary, self.history, self.pending = store.context(thread)
@@ -320,6 +325,7 @@ class Run:
             updates[key] = dict(state["reports"][key], status="waiting")
         return dict(route=route.model_dump(), tasks=[t.model_dump() for t in tasks], reports=updates,
                     strategy=self.strategy, again=bool(decision and decision.again),
+                    direct_reply=decision.reply if decision else None,
                     batches=decision.batches if decision else state.get("batches", []),
                     invalid_plan=decision is None, session=session, metrics=self.metrics())
 
@@ -356,6 +362,9 @@ class Run:
         self.log("调度器", "已恢复执行进度")
         # Worker writes can survive a crash just before the next gate records usage.
         for key, report in state["reports"].items():
+            for item in exchanges(report):
+                if "cache_key" in item:
+                    self.read_cache[tuple(item["cache_key"])] = json.loads(item["content"])
             if report.get("last_wave") == state.get("wave"):
                 self.log("调度器", f"从检查点取回 {key} 第 {report['attempt']} 次执行结果")
                 self.model.usage_complete = False
@@ -382,6 +391,9 @@ class Run:
                 job["todo"] = todo
             jobs.append(Send("worker", job))
         if not jobs and state.get("again") and all(r["status"] == "success" for r in state["reports"].values()):
+            batches = state.get("batches")
+            if batches and all(state["reports"][item["task"]].get("only_reused") for item in batches[-1]):
+                return "finish"
             return "supervisor"
         return jobs or "finish"
 
@@ -447,7 +459,7 @@ class Run:
             name, args = decision
             return prepare_reads(job, dict(name=name, args=args, id="demo_" + uid()), prior)
         context = dict(self.clock, goal=task["goal"], inputs=job["inputs"], todo=job.get("todo"),
-                       remaining_reads=MAX_READS - len(previous.get("reads", [])))
+                       remaining_reads=MAX_READS - len(previous.get("reads", [])) - previous.get("reused", 0))
         if job.get("autonomous"):
             day = None
         else:
@@ -503,6 +515,11 @@ class Run:
             report.update(status="retry", pending_batch=batch, pending_wave=wave)
             return report
         self.merge_reads(batch, report, wave, node)
+        report["only_reused"] = bool(report.get("reused")) and not report["reads"]
+        if report["status"] == "success" and job.get("autonomous") and all(
+                "payload" in i and empty_read(i["name"], i["payload"]) for i in batch):
+            self.log(node, "本批未找到匹配记录，返回已查范围")
+            return report
         if job.get("needs_single") and report.get("choices") and report["status"] == "success":
             report["status"] = "waiting"
         resolved = job.get("needs_single") and "meeting" in report
@@ -517,11 +534,37 @@ class Run:
             report["reason"] = "权限不足，请检查密钥或授权"
 
     async def execute_reads(self, job, report, batch, node):
+        """Coalesce concurrent requests within this run, including confirmed empty results."""
+        pending = [i for i in batch if "payload" not in i and "error" not in i]
+        capacity = max(0, MAX_READS - len(report["reads"]) - report.get("reused", 0))
+        if len(pending) > capacity:
+            report.update(status="failed", reason="已用完本任务的查询次数，部分查询未执行")
+            self.log(node, report["reason"])
+            for item in pending[capacity:]:
+                item.update(error=report["reason"], skipped=True)
+            pending = pending[:capacity]
+        keys = [read_key(i["name"], i["actual"]) for i in pending]
+        async with AsyncExitStack() as locks:
+            for key in sorted(set(keys)):
+                await locks.enter_async_context(self.read_locks.setdefault(key, asyncio.Lock()))
+            for item, key in zip(pending, keys):
+                if key in self.read_cache:
+                    item.update(payload=self.read_cache[key], reused=True)
+                    report["reused"] = report.get("reused", 0) + 1
+                    self.log(node, f"复用本轮查询结果 · {item['name']}")
+            remaining = await self.dispatch_reads(job, report, batch, node)
+            for item, key in zip(pending, keys):
+                if "payload" in item:
+                    self.read_cache[key] = item["payload"]
+            return remaining
+
+    async def dispatch_reads(self, job, report, batch, node):
         """Reserve before dispatch. Only unfinished calls consume another slot on retry."""
         pending = [item for item in batch if "payload" not in item and "error" not in item]
-        slots = await asyncio.to_thread(self.store.reserve_reads, self.run_id, job["task"]["id"],
-                                        MAX_READS, len(pending))
-        remaining = MAX_READS - slots[-1] if slots else 0
+        limit = MAX_READS - report.get("reused", 0)
+        slots = (await asyncio.to_thread(self.store.reserve_reads, self.run_id, job["task"]["id"],
+                                         limit, len(pending)) if pending and limit > 0 else [])
+        remaining = limit - slots[-1] if slots else 0
         if len(pending) > len(slots):
             report.update(status="failed", reason="已用完本任务的查询次数，部分查询未执行")
             self.log(node, report["reason"])
@@ -564,21 +607,31 @@ class Run:
             payload = item.get("payload")
             if name in READ_TOOLS.values():
                 report["day"] = args["day"]
+                if name == "read_work":
+                    report["include_notices"] = bool(re.search("飞书|消息|通知|备注", self.question))
             if "error" not in item:
                 try:
                     if name == NOTICE_TOOL:
                         choices.update((m["id"], m) for m in invitations(payload))
                     else:
                         absorb(report, name, payload, self.question)
+                    if empty_read(name, payload):
+                        report.setdefault("missing", []).append({
+                            "tool": name, "domain": report["domain"], "args": args,
+                            "reason": payload.get("reason") or "该来源按当前条件未找到匹配记录"})
                     self.log(node, f"已取得查询结果 · {name}")
                 except Exception as exc:
+                    self.read_cache.pop(read_key(name, item["actual"]), None)
                     self.log_read_error(node, exc, False, report)
                     item["error"] = "来源不可用"
             if "error" in item:
                 report["status"] = "failed"
                 payload = {"error": item["error"]}
             call = dict(id=item["id"], type="function", function=dict(name=name, arguments=dump(args)))
-            report["exchanges"].append(dict(wave=wave, call=call, content=dump(payload)))
+            receipt = dict(wave=wave, call=call, content=dump(payload))
+            if "error" not in item:
+                receipt["cache_key"] = read_key(name, item["actual"])
+            report["exchanges"].append(receipt)
 
         if not any(r["name"] in READ_TOOLS.values() for r in report["reads"]):
             report["day"] = next((r["args"]["day"] for r in report["reads"] if "day" in r["args"]),
@@ -615,7 +668,14 @@ class Run:
     def with_receipts(self, reports, *, messages=None):
         """Build a private conversation per worker. Never mutate a sibling's prompt."""
         messages = list(self.messages if messages is None else messages)
-        steps = [step for r in reports for step in exchanges(r)]
+        steps, seen = [], set()
+        for r in reports:
+            for step in exchanges(r):
+                key = tuple(step.get("cache_key", ()))
+                if key and key in seen:
+                    continue
+                seen.add(key)
+                steps.append(step)
         for wave in sorted({s["wave"] for s in steps}):
             self.append_tools([s for s in steps if s["wave"] == wave], messages)
         return messages
@@ -750,7 +810,9 @@ class Run:
         self.messages = list(state["session"]["messages"])
         messages = self.with_receipts(reports)
         change = None
-        if not failed and len(final) == 1 and final[0]["domain"] == "coordination":
+        if not failed and state.get("direct_reply") and not route.todo:
+            answer = Answer(text=state["direct_reply"])
+        elif not failed and len(final) == 1 and final[0]["domain"] == "coordination":
             answer = Answer(text=final[0]["text"])
             change = final[0].get("change")
             if change:

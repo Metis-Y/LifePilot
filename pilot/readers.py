@@ -77,7 +77,7 @@ def prepare_reads(job, decisions, prior):
     seen = []
     for step in prior:
         fn = step["call"]["function"]
-        seen.append((fn["name"], checked(fn["name"], json.loads(fn["arguments"]))))
+        seen.append(read_key(fn["name"], checked(fn["name"], json.loads(fn["arguments"]))))
     if not decisions:
         raise ReadValidationError("无有效工具调用")
     batch = []
@@ -86,13 +86,30 @@ def prepare_reads(job, decisions, prior):
             raise ReadValidationError("无有效工具调用")
         name, args = call.get("name"), call.get("args")
         actual = checked(name, args)
-        if (name, actual) in seen:
+        identity = read_key(name, actual)
+        if identity in seen:
             continue
-        seen.append((name, actual))
+        seen.append(identity)
         batch.append(dict(id=call["id"], name=name, args=args, actual=actual))
     if task.get("tool") and len(batch) > 1:
         raise ReadValidationError("定向任务仅允许一次查询")
     return batch
+
+
+def read_key(name, actual):
+    """A normalized read identity, including the server-assigned domain."""
+    defaults = {"keyword": "", "sender": "", "start": None, "end": None,
+                "tracked_only": False, "status": "open"}
+    fields = {k: v for k, v in actual.items() if k not in defaults or v != defaults[k]}
+    return name, json.dumps(fields, sort_keys=True, ensure_ascii=False)
+
+
+def empty_read(name, payload):
+    if name == "get_task":
+        return payload.get("task") is None
+    if name in ("search_messages", "list_tasks"):
+        return not payload.get("messages" if name == "search_messages" else "tasks")
+    return not (payload.get("events") or payload.get("notices") or payload.get("meetings"))
 
 
 def absorb(report, name, payload, question):
