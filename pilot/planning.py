@@ -140,6 +140,8 @@ def public_result(report):
         extras.update(date=report["meeting"]["date"], meeting=report["meeting"])
         if not report.get("events") and "notices" not in report:
             return dict(day=report["day"], **extras)
+    elif "choices" in report:
+        extras["candidates"] = report["choices"]
     if report["domain"] == "coordination":
         return dict(day=report["day"], text=report["text"])
     data = dict(day=report["day"], events=report["events"], **extras)
@@ -148,6 +150,18 @@ def public_result(report):
     elif report["domain"] == "work" and "content" in report:
         data["notices"] = json.loads(report["content"]).get("notices", [])
     return data
+
+
+def calendar_days(reports):
+    """An empty calendar is still evidence for its date. Publication dates are separate."""
+    return {r["args"]["day"] for report in reports for r in report.get("reads", [])
+            if r["name"] in READ_TOOLS.values()}
+
+
+def needs_single_result(key, tasks):
+    """A planned scalar reference requires one object, a full result may contain many."""
+    return any(ref == f"{key}.date" or ref == f"{key}.meeting" or ref.startswith(f"{key}.meeting.")
+               for t in tasks for ref in (t.get("inputs") or {}).values())
 
 
 def bind_inputs(task, reports):
@@ -175,6 +189,8 @@ def task_job(task, reports, day, wave, *, may_propose):
             job["day"] = date.fromisoformat(inputs.pop("day")).isoformat()
         job["inputs"] = inputs
         if spec.agent == "coordination" and spec.inputs is None:
+            job["calendar_days"] = sorted(calendar_days(reports[k] for k in spec.needs))
+            job["selections"] = [reports[k]["meeting"] for k in spec.needs if reports[k].get("user_selected")]
             # Preserve native tool receipts for full direct dependencies only.
             job["receipts"] = [reports[k] for k in spec.needs if exchanges(reports[k])
                                and "meeting" not in reports[k]]

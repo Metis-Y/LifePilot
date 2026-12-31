@@ -39,7 +39,9 @@ class Delegate(Model):
     async def delegate(self, prompt, messages, tools):
         names = {t["function"]["name"] for t in tools}
         assert names <= {"work_agent", "study_agent", "life_agent", "coordination_agent",
-                         "save_memory", "propose_todo"}
+                         "save_memory", "propose_todo", "request_selection"}
+        if "request_selection" in names:
+            assert any(json.loads(m["content"]).get("candidates") for m in messages if m["role"] == "tool")
         for tool in tools:
             if tool["function"]["name"].endswith("_agent"):
                 params = tool["function"]["parameters"]
@@ -119,6 +121,23 @@ async def test_one_local_clock_for_supervisor_reader_and_coordination(db, monkey
     assert all(expected.items() <= context.items() for context in model.reads + model.inputs)
     assert out["meta"]["calls"] == [{"name": "read_courses", "day": "2026-11-02"}]
     assert out["meta"]["route"]["day"] == "2026-11-02"
+
+
+@pytest.mark.asyncio
+async def test_clock_reply_needs_no_reader_or_business_tool(db, monkeypatch):
+    local = Mock()
+    local.now.return_value = datetime(2026, 11, 1, 8, 15).astimezone()
+    monkeypatch.setattr("pilot.graph.datetime", local)
+
+    class ClockReply(Delegate):
+        async def delegate(self, prompt, messages, tools):
+            context = json.loads(prompt.splitlines()[-1].split("：", 1)[1])
+            return [], f"{context['weekday']} {context['now'][11:16]}"
+
+    model = ClockReply()
+    result = await Run(db, "x", "今天星期几，现在几点？", model=model, strategy="direct").execute()
+    assert result["reply"] == "星期日 08:15"
+    assert not model.reads and not result["meta"]["calls"] and not result["meta"]["tasks"]
 
 
 @pytest.mark.asyncio
@@ -250,14 +269,57 @@ async def test_parallel_overflow_reports_only_executed_reads(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("published, count", [("2026-10-31", 0), (DAY, 1), ("2026-11-02", 2)])
+async def test_invitations_do_not_override_calendar_or_force_selection(db, published, count):
+    target = "2026-11-06"
+    model = BatchReader([action("read_work", day=target),
+                         action("read_meeting_notices", day=published)], [], role="work")
+    model.turns = iter([[read("work", "汇总 11 月 6 日的工作安排")], []])
+    result = await Run(db, "x", "汇总 11 月 6 日的工作安排", model=model, today=FIRST, strategy="direct").execute()
+    meta = result["meta"]
+    assert meta["status"] == "completed" and meta["route"]["day"] == target
+    assert "waiting" not in meta and "selected_meeting" not in meta and "proposal" not in meta
+    observed = model.observed[-1][0]
+    assert observed["events"][0]["day"] == target
+    if count == 1:
+        assert observed["date"] == "2026-11-02"
+    else:
+        assert len(observed["candidates"]) == count
+
+
+@pytest.mark.asyncio
+async def test_incidental_invitation_does_not_disable_coordination(db):
+    target = "2026-11-05"
+    model = BatchReader([action("read_work", day=target), action("read_meeting_notices", day=DAY)],
+                        [], role="work")
+    model.turns = iter([[read("work", "查11月5日会议")], [read("coordination", "建议改期")]])
+    result = await Run(db, "x", "建议调整11月5日的会议", model=model, today=FIRST, strategy="direct").execute()
+    assert result["meta"]["route"]["day"] == target
+    assert model.inputs[-1]["day"] == target and model.inputs[-1]["allow_change"]
+    assert model.inputs[-1]["selected_meeting"] is None and "proposal" not in result["meta"]
+
+
+@pytest.mark.asyncio
+async def test_selection_cannot_reference_unverified_candidates(db):
+    model = Delegate([read("work", "查2026-11-02发布的组会邀请")],
+                     [action("request_selection", source="invented")])
+    out = await Run(db, "x", "核对一场组会", model=model, today=FIRST, strategy="direct").execute()
+    assert out["meta"]["status"] == "failed" and "waiting" not in out["meta"]
+    assert len(out["meta"]["calls"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_parallel_notice_selection_preserves_calendar_across_pause(db):
     model = BatchReader([action("read_work", day=DAY),
-                         action("read_meeting_notices", day="2026-11-02")], role="work")
-    pause = await Run(db, "x", "查工作和组会", model=model, today=FIRST, strategy="direct").execute()
+                         action("read_meeting_notices", day="2026-11-02")], [], role="work")
+    model.turns = iter([[read("work", "查今天工作日程和明天发布的组会邀请")],
+                        [action("request_selection", source="T1")], []])
+    pause = await Run(db, "x", "查今天的工作日程，帮我选一场组会", model=model, today=FIRST, strategy="direct").execute()
     choice = pause["meta"]["waiting"]["choices"][1]
     row, = db.open_runs()
     out = await Run.reopen(db, row, model=model).execute(choice=choice["id"])
-    assert out["meta"]["status"] == "completed" and len(model.reads) == 1
+    assert out["meta"]["status"] == "completed" and len(model.reads) == 2
+    assert out["meta"]["route"]["day"] == DAY and out["meta"]["selected_meeting"] == choice
     assert model.observed[-1][0]["meeting"] == choice
     assert {e["day"] for e in model.observed[-1][0]["events"]} == {DAY}
 
@@ -293,14 +355,19 @@ async def test_direct_observes_day_then_delegates_parallel_workers(db):
 
 @pytest.mark.asyncio
 async def test_direct_resume_keeps_strategy_and_selected_observation(db, monkeypatch):
-    first = Delegate([read("work", "查2026-11-02发布的组会邀请")])
-    pause = await Run(db, "x", "核对组会", model=first, today=FIRST, strategy="direct").execute()
+    first = Delegate([read("work", "查2026-11-02发布的组会邀请")], [action("request_selection", source="T1")])
+    local = Mock()
+    local.now.return_value = datetime(2026, 11, 1, 23, 59, 58).astimezone()
+    monkeypatch.setattr("pilot.graph.datetime", local)
+    pause = await Run(db, "x", "核对一场组会和当天的课", model=first, strategy="direct").execute()
     choice = pause["meta"]["waiting"]["choices"][1]
     monkeypatch.setenv("PILOT_ORCHESTRATION", "planned")
     resumed = Delegate([read("study", f"查{choice['date']}的课表")], [])
     row, = db.open_runs()
     result = await Run.reopen(db, row, model=resumed).execute(choice=choice["id"])
     assert resumed.observed[0][0]["meeting"] == choice
+    assert resumed.reads[0]["now"] == first.reads[0]["now"] == local.now.return_value.isoformat()
+    local.now.assert_called_once_with()
     assert result["meta"]["strategy"] == "direct"
     assert [m["name"] for m in result["meta"]["calls"]] == ["read_meeting_notices", "read_courses"]
 

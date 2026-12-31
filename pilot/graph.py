@@ -18,8 +18,8 @@ from .dag import leaves, merge_results, progress, ready
 from .memory import compact, native_messages, recall, save_memory
 from .model import Answer, CLOCK, DOMAINS, Model, PreferenceDecision, PreferenceReview, Report, Route, Shift
 from .orchestration import SCOPE, STRATEGIES
-from .planning import (COORDINATION_LABEL, NOTICE_TOOL, PlanTask, canonical_agent,
-                       exchanges, meeting_plan, task_job)
+from .planning import (COORDINATION_LABEL, NOTICE_TOOL, PlanTask, calendar_days, canonical_agent,
+                       exchanges, meeting_plan, needs_single_result, task_job)
 from .readers import MAX_READS, ReadValidationError, absorb, allowed_tools, demo_request, demo_step, prepare_reads
 from .retry import MAX_ATTEMPTS, backoff, transient
 from .store import dump, uid
@@ -173,7 +173,7 @@ def evidence(inputs):
 
 
 def describe(report):
-    if "meeting" in report:
+    if "meeting" in report and (report.get("user_selected") or not report.get("text")):
         m = report["meeting"]
         return f"{m['date']} {m['title']} {m['start']}–{m['end']}"
     text = report.get("text") or "、".join(
@@ -287,8 +287,6 @@ class Run:
     async def supervisor(self, state):
         if "session" not in state:
             await self.prepare()
-        if self.strategy == "direct":
-            self.log("Supervisor", f"直接调用 · 第 {len(state.get('batches', [])) + 1} 轮决策")
         try:
             decision = await STRATEGIES[self.strategy].decide(self, state)
             route, tasks = decision.route, decision.tasks
@@ -302,7 +300,7 @@ class Run:
             tasks = [PlanTask.model_validate(t) for t in state.get("tasks", [])]
         if decision:
             names = "、".join(dict.fromkeys(LABELS[t.agent] for t in tasks))
-            label = names or "需要补充信息"
+            label = names or "直接回复或澄清"
             if self.strategy == "planned":
                 label = f"{route.day} · {label}"
             self.log("Supervisor", "处理偏好" if route.intent == "memory" else label)
@@ -310,7 +308,11 @@ class Run:
                 self.log("调度器", f"计划校验通过，共 {len(tasks)} 项任务")
         session = dict(messages=list(self.messages), tool_start=self.tool_start,
                        request=self.request, cursor=self.cursor, memory_write=self.memory_write)
-        return dict(route=route.model_dump(), tasks=[t.model_dump() for t in tasks],
+        updates = {}
+        if decision and decision.selection:
+            key = decision.selection
+            updates[key] = dict(state["reports"][key], status="waiting")
+        return dict(route=route.model_dump(), tasks=[t.model_dump() for t in tasks], reports=updates,
                     strategy=self.strategy, again=bool(decision and decision.again),
                     batches=decision.batches if decision else state.get("batches", []),
                     invalid_plan=decision is None, session=session, metrics=self.metrics())
@@ -369,6 +371,7 @@ class Run:
                            may_propose=not todo and route["intent"] == "plan" and outputs == {task["id"]})
             # Older direct checkpoints still have a fixed date on each reader.
             job["autonomous"] = state.get("strategy") == "direct" and task.get("day") is None
+            job["needs_single"] = needs_single_result(task["id"], state["tasks"])
             if todo and task["agent"] == todo["domain"]:
                 job["todo"] = todo
             jobs.append(Send("worker", job))
@@ -384,7 +387,7 @@ class Run:
         if not meeting:
             raise ValueError("请选择通知中的组会")
         self.log("调度器", f"已选择 {meeting['date']} 的{meeting['title']}")
-        return {"reports": {key: dict(report, status="success", meeting=meeting)}}
+        return {"reports": {key: dict(report, status="success", meeting=meeting, user_selected=True)}}
 
     async def worker(self, job):
         task, day, previous = job["task"], job["day"], job["previous"]
@@ -467,7 +470,10 @@ class Run:
             report.update(status="retry", pending_batch=batch, pending_wave=wave)
             return report
         self.merge_reads(batch, report, wave, node)
-        if report["status"] == "success" and not task.get("tool") and remaining and "meeting" not in report:
+        if job.get("needs_single") and report.get("choices") and report["status"] == "success":
+            report["status"] = "waiting"
+        resolved = job.get("needs_single") and "meeting" in report
+        if report["status"] == "success" and not task.get("tool") and remaining and not resolved:
             report["status"] = "continue"
         return report
 
@@ -515,7 +521,9 @@ class Run:
 
     def merge_reads(self, batch, report, wave, node):
         """Fold results in request order, keeping one native receipt for each logical call."""
-        choices = {}
+        choices = {item["id"]: item for item in report.get("choices", [])}
+        if "meeting" in report:
+            choices[report["meeting"]["id"]] = report["meeting"]
         for item in batch:
             if item.get("skipped"):
                 continue
@@ -544,12 +552,12 @@ class Run:
                                  report["day"])
         if report["status"] != "failed" and any(i["name"] == NOTICE_TOOL for i in batch):
             self.log(node, f"找到 {len(choices)} 场组会")
-            if not choices:
-                report.update(status="failed", reason="没有找到组会通知")
-            elif len(choices) > 1:
-                report.update(status="waiting", choices=list(choices.values()))
-            else:
+            if len(choices) == 1:
+                report.pop("choices", None)
                 report["meeting"] = next(iter(choices.values()))
+            else:
+                report.pop("meeting", None)
+                report["choices"] = list(choices.values())
 
     def append_tools(self, reports, messages=None):
         # Join the parallel calls before mutating the shared array, never interleave a
@@ -593,10 +601,10 @@ class Run:
             return Answer(text="\n".join(lines)[:2400])
         if self.model.name:
             analyses = [r["text"] for r in reports if r["domain"] == "coordination"]
-            selections = [r["meeting"] for r in reports if "meeting" in r]
+            selections = [r["meeting"] for r in reports if r.get("user_selected")]
             result = await self.model.ask(Report,
                 "直接汇总用户问的事项，严格遵循指定字段和格式。多天分开，区分发布日、事件日与截止时间。"
-                "忽略无关结果，不附加其他提醒、建议、内部编号或工具状态。资料不全时简述缺口。"
+                "有用户选择时以 selections 为准。忽略无关结果，不附加其他提醒、建议、内部编号或工具状态。资料不全时简述缺口。"
                 "不代做或提交作业，不声称已执行变更。",
                 {**self.request, "day": route.day, "analyses": analyses, "selections": selections},
                 messages=messages)
@@ -606,16 +614,15 @@ class Run:
     async def coordinate(self, job):
         task, inputs, day = job["task"], job["inputs"], job["day"]
         events, meetings = evidence(inputs)
-        meeting = meetings[0] if len(meetings) == 1 else None
+        selected = job.get("selections", []) if self.strategy == "direct" else meetings
+        meeting = selected[0] if len(selected) == 1 else None
         if not task["day"] and task["inputs"] is None:
-            dates = {e["day"] for e in events} | {m["date"] for m in meetings}
-            if not dates and self.strategy == "direct":
-                dates = {v["day"] for v in inputs.values() if isinstance(v, dict) and v.get("day")}
+            dates = set(job.get("calendar_days", [])) or {e["day"] for e in events}
             if len(dates) == 1:
                 day = dates.pop()
         # A proposal may only refer to an editable event actually received by this task.
         # Multi-output, intermediate and consultation-only tasks cannot issue a proposal.
-        allow = (job["may_propose"] and not meetings
+        allow = (job["may_propose"] and (bool(task["day"]) or len(job.get("calendar_days", [])) <= 1)
                  and any(e["editable"] and e["day"] == day for e in events))
         self.log(COORDINATION_LABEL, f"{task['id']} · 检索偏好与相似经历")
         lookup = " ".join([self.question, task["goal"], *(e["title"] for e in events)])
@@ -634,9 +641,9 @@ class Run:
                 "结合提问时刻、已知期限、依赖和偏好，优先给可行安排，再简述取舍。"
                 "只分析用户问的日期和事项。学习任务仅建议时间分配，不代做或提交。"
                 "只使用已知条件，缺少关键依据时指出不确定性，不编造优先级或截止时间。"
-                "只有确需调整且能安全安排时提出一个同日可编辑事件的改期，使用原始 event_id、"
+                "仅查询、汇总或核对冲突时 change 为 null。用户要调整且能安全安排时可建议同日改期，使用原始 event_id、"
                 "24 小时制 HH:MM，保留时长。其余情况 change 为 null。禁止承诺已经执行。"
-                "若用户要求替代方案，避开上次建议。selected_meeting 是选定的组会。"
+                "若用户要求替代方案，避开上次建议。区分通知发布日和事件日，不改变用户的目标日期。"
                 "allow_change 为 false 时仅分析，不提出改期操作，change 必须为空。",
                 {**self.request, "day": day, "goal": task["goal"], "inputs": context,
                  "memories": memories, "selected_meeting": meeting, "allow_change": allow},
@@ -662,7 +669,8 @@ class Run:
         for task in tasks:
             task["agent"] = canonical_agent(task["agent"])
             report = state["reports"].get(task["id"], {})
-            task["notice"] = task.get("notice", False) or task.get("tool") == NOTICE_TOOL or "meeting" in report
+            task["notice"] = (task.get("notice", False) or task.get("tool") == NOTICE_TOOL
+                              or ("meeting" in report or "choices" in report) and not calendar_days([report]))
             task["day"] = report.get("day")
             task["read_count"] = len(report.get("reads", []))
         recalled = {m["id"]: m for r in state["reports"].values() for m in r.get("memories", [])}
@@ -683,14 +691,11 @@ class Run:
         outputs = leaves(tasks)
         final = [r for k, r in ordered if k in outputs]
         failed = state["invalid_plan"] or any(r["status"] == "failed" for r in reports)
-        meetings = [r["meeting"] for r in reports if "meeting" in r]
-        if len(meetings) == 1:
-            route.day = meetings[0]["date"]
-        elif self.strategy == "direct" and len(final) > 1:
-            days = {r["day"] for r in final}
-            if len(days) == 1:
-                route.day = days.pop()
-        elif len(final) == 1:
+        meetings = [r["meeting"] for r in reports if r.get("user_selected")]
+        days = calendar_days(reports) if self.strategy == "direct" else set()
+        if len(days) == 1:
+            route.day = days.pop()
+        elif not days and len(final) == 1:
             route.day = final[0]["day"]
         count = sum(r["domain"] != "coordination" for r in reports)
         if count:
