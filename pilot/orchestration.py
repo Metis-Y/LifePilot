@@ -29,7 +29,7 @@ SCOPE = (
 )
 DIRECT = (
     f"你是学生个人事务助手的主管。直接调用专业 Agent，不输出计划或推理。{SCOPE}"
-    "目标写清事项名称、所需事实、日期和限制，不展开角色职责，不指定工具或参数。"
+    "goal 只写事项名称、所需事实、日期和限制，尽量在300字内，不指定工具或参数。协调时自动传入查询结果。"
     "独立目标并行派发，同一领域相关事实合并查询，日历按天委派。仅当关键信息依赖上游时等待结果。"
     "需要权衡时才调用 coordination_agent。协调全天日程时考虑各领域的固定安排。"
     "仅用户明确要求修改待办记录才调用 propose_todo。安排时间做某事不等于标记完成。变更均需确认。"
@@ -70,8 +70,7 @@ def agent_tools(memory, selectable=()):
     descriptions = {name: DESCRIPTIONS[role] for name, role in ROLES.items()}
     descriptions["coordination_agent"] = "结合已查结果和用户偏好分析冲突、权衡优先级或给出安排建议。"
     for name, description in descriptions.items():
-        fields = {"goal": {"type": "string", "minLength": 1, "maxLength": MAX_GOAL_LENGTH,
-                           "description": "本次目标和必要条件。尽量在300字内，协调时已有查询结果会自动传入。"}}
+        fields = {"goal": {"type": "string", "minLength": 1, "maxLength": MAX_GOAL_LENGTH}}
         tools.append(function(name, description, dict(type="object", properties=fields,
                                                        required=["goal"], additionalProperties=False)))
     tools.append(function("propose_todo", "仅用户明确要求时申请新增、修改、标记完成或移出待办。只生成待确认的记录变更。",

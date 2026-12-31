@@ -10,8 +10,19 @@ from pilot.generate import enrich
 from pilot.evaluate import cases, evaluate_case, BASE
 from pilot.graph import Run
 from pilot.memory import compact, recall
-from pilot.model import Model
+from pilot.model import Model, Route, compact_schema
 from pilot.store import Store
+
+
+def test_schema_compaction_keeps_title_argument_and_validation():
+    raw = Route.model_json_schema()
+    slim = compact_schema(raw)
+    todo = slim["$defs"]["TodoRequest"]
+    assert "title" not in slim and "title" in raw
+    assert todo["properties"]["title"]["anyOf"][0]["maxLength"] == 120
+    assert todo["required"] == ["action", "domain"]
+    assert todo["additionalProperties"] is False
+    assert slim["properties"]["tasks"] == {k: v for k, v in raw["properties"]["tasks"].items() if k != "title"}
 
 
 def completion(msg=None, calls=None):
@@ -109,6 +120,7 @@ async def test_chat_protocol_and_batches(monkeypatch, tmp_path):
         if data.get("tools") and "你负责路由" not in prompt:
             tool, = data["tools"]
             assert tool["function"]["parameters"]["required"] == ["day"]
+            assert "title" not in tool["function"]["parameters"]["properties"]["day"]
             return completion(calls=[read_call(tool["function"]["name"])])
         if "你负责路由" in prompt:
             assert [t["function"]["name"] for t in data["tools"]] == ["save_memory"]
