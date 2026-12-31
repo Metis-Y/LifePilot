@@ -10,6 +10,7 @@ from .dag import MAX_TASKS, Task, validate_graph
 from .tools import READ_TOOLS, ROLE_TOOLS
 
 READERS = tuple(READ_TOOLS)
+MAX_GOAL_LENGTH = 800
 COORDINATION_LABEL = "Coordination Agent"
 NOTICE_TOOL = "read_meeting_notices"
 # Only these result fields leave the worker. Tool envelopes, memory, metrics and
@@ -36,7 +37,7 @@ def canonical_agent(agent):
 
 class PlanTask(Task):
     agent: Literal["work", "study", "life", "coordination"]
-    goal: str = Field(default="", max_length=300)
+    goal: str = Field(default="", max_length=MAX_GOAL_LENGTH)
     tool: Literal["read_work", "read_courses", "read_personal", "read_meeting_notices",
                   "search_messages", "list_tasks", "get_task"] | None = None
     day: str | None = None

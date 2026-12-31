@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from .affairs import TodoRequest
 from .dag import MAX_TASKS
 from .model import Route
-from .planning import PlanTask, plan_for, public_result, validate_plan
+from .planning import MAX_GOAL_LENGTH, PlanTask, plan_for, public_result, validate_plan
 from .retry import CallValidationError, schema_error
 from .store import dump
 
@@ -65,8 +65,8 @@ def agent_tools(memory, selectable=()):
     descriptions = {name: DESCRIPTIONS[role] for name, role in ROLES.items()}
     descriptions["coordination_agent"] = "结合已查结果和用户偏好分析冲突、权衡优先级或给出安排建议。"
     for name, description in descriptions.items():
-        fields = {"goal": {"type": "string", "minLength": 1, "maxLength": 300,
-                           "description": "本次目标和已知条件。只提供这个角色需要的信息。"}}
+        fields = {"goal": {"type": "string", "minLength": 1, "maxLength": MAX_GOAL_LENGTH,
+                           "description": "本次目标和必要条件。尽量在300字内，协调时已有查询结果会自动传入。"}}
         tools.append(function(name, description, dict(type="object", properties=fields,
                                                        required=["goal"], additionalProperties=False)))
     tools.append(function("propose_todo", "仅用户明确要求时申请新增、修改、标记完成或移出待办。只生成待确认的记录变更。",
@@ -117,8 +117,8 @@ def delegated_task(name, args, index, needs, log):
             if hint not in goal:
                 goal = f"{goal}（日期 {hint}）"
         log("Supervisor", f"{name} 已将 {key} 归入委派目标")
-    if len(goal) > 300:
-        raise CallValidationError(f"{name} 的 goal 请缩短至 300 字以内")
+    if len(goal) > MAX_GOAL_LENGTH:
+        raise CallValidationError(f"{name} 的 goal 共 {len(goal)} 字，请缩短至 {MAX_GOAL_LENGTH} 字以内")
     role = "coordination" if name == "coordination_agent" else ROLES[name]
     return PlanTask(id=f"T{index}", agent=role, needs=needs, goal=goal)
 

@@ -11,6 +11,7 @@ import pytest
 from pilot.graph import Run
 from pilot.model import Answer, Model, PreferenceReview, Report
 from pilot.orchestration import MAX_ROUNDS
+from pilot.planning import MAX_GOAL_LENGTH
 from pilot.store import Store
 from pilot.tools import ROLE_TOOLS, connect
 
@@ -510,6 +511,17 @@ async def test_delegation_rejection_is_private_and_does_not_replay_memory(db):
     assert [c["name"] for c in out["meta"]["calls"]] == ["save_memory", "read_courses"]
     assert "本批均未执行" not in str(db.context("x")[1])
     assert "本批均未执行" not in str(model.observed[2])
+
+
+@pytest.mark.asyncio
+async def test_coordination_preserves_long_goals_and_repairs_above_limit(db):
+    goal = "查" * MAX_GOAL_LENGTH
+    model = Delegate([read("study", "查课程")], [read("coordination", goal + "查")],
+                     [read("coordination", goal)])
+    out = await Run(db, "x", "帮我安排复习", model=model, today=FIRST, strategy="direct").execute()
+    assert out["meta"]["status"] == "completed"
+    assert model.inputs[-1]["goal"] == goal and len(out["meta"]["calls"]) == 1
+    assert str(MAX_GOAL_LENGTH) in model.observed[-1][-1]["error"]
 
 
 @pytest.mark.asyncio

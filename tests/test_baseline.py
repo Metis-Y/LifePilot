@@ -58,6 +58,20 @@ async def test_review_material_keeps_actual_receipts_separate_from_reference(tmp
 
 
 @pytest.mark.asyncio
+async def test_date_dependent_review_distinguishes_real_but_unrelated_events():
+    case = next(c for c in sample() if c.group == "dependent")
+    day = case.day
+    published = case.reads[0][1]
+    events = [dict(day=day, title="分享会", start_at="14:00"), dict(day=day, title="实习", start_at="12:00")]
+    evidence = dict(reply="两场不在同一天", reference={"events": events},
+                    observations=[{"result": {"events": [dict(events[1], day=published)]}},
+                                  {"result": {"meetings": [dict(date=day, title="分享会", start="14:00")]}}])
+    facts = review_material(case, evidence)["reference"]["required_events"]
+    assert [e["retrieved"] for e in facts] == [True, False]
+    assert facts[1]["day"] == day and evidence["reference"]["events"] == events
+
+
+@pytest.mark.asyncio
 async def test_review_keeps_successful_todo_evidence_despite_calendar_timeout(tmp_path):
     case = next(c for c in sample() if c.fault)
     store = Store(tmp_path / "review.db", first=BASE)
