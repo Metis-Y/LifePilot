@@ -482,11 +482,74 @@ async def test_repeated_role_keeps_per_task_dates_and_goals(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra", [{"tool": "read_personal"}, {"day": DAY}, {"args": {"day": DAY}}])
+@pytest.mark.parametrize("extra", [{"tool": "read_personal"}, {"args": {"day": DAY}}])
 async def test_supervisor_cannot_set_reader_parameters(db, extra):
     model = Delegate([action("life_agent", goal="查生活安排", **extra)])
     out = await Run(db, "x", "查生活安排", model=model, today=FIRST, strategy="direct").execute()
     assert out["meta"]["status"] == "failed" and not out["meta"]["calls"] and not model.reads
+    assert len(model.observed) == 1
+
+
+@pytest.mark.asyncio
+async def test_supervisor_date_hint_is_kept_in_goal_only(db):
+    model = Delegate([action("life_agent", goal="查生活安排", day="2026-11-02")], [])
+    out = await Run(db, "x", "查明天安排", model=model, today=FIRST, strategy="direct").execute()
+    task, = out["meta"]["route"]["tasks"]
+    assert "2026-11-02" in task["goal"] and task["day"] is task["tool"] is None
+    assert out["meta"]["calls"] == [{"name": "read_personal", "day": "2026-11-02"}]
+
+
+@pytest.mark.asyncio
+async def test_delegation_rejection_is_private_and_does_not_replay_memory(db):
+    memory = action("save_memory", content="周二晚上只看书")
+    model = Delegate([memory, action("study_agent", goal="")], [memory, read("study", "查课表")], [])
+    out = await Run(db, "x", "周二晚上只看书，查课表", model=model, today=FIRST, strategy="direct").execute()
+    assert out["meta"]["status"] == "completed"
+    assert len(model.observed[1]) == 2
+    assert all(r["executed"] is False and "goal" in r["error"] for r in model.observed[1])
+    assert [c["name"] for c in out["meta"]["calls"]] == ["save_memory", "read_courses"]
+    assert "本批均未执行" not in str(db.context("x")[1])
+    assert "本批均未执行" not in str(model.observed[2])
+
+
+@pytest.mark.asyncio
+async def test_reject_twice_records_field_only_and_stops(db):
+    bad = [action("propose_todo", domain="study", action="sensitive-value")]
+    model = Delegate(bad, bad)
+    out = await Run(db, "x", "查待办", model=model, today=FIRST, strategy="direct").execute()
+    trace = str(out["meta"]["trace"])
+    assert len(model.observed) == 2 and not out["meta"]["calls"]
+    assert "action" in trace and "literal_error" in trace and "sensitive-value" not in trace
+    assert out["meta"]["status"] == "failed" and not out["meta"].get("proposal")
+
+
+@pytest.mark.asyncio
+async def test_reader_repair_keeps_prior_results_and_mcp_budget(db):
+    model = BatchReader([action("read_courses", day=DAY)], [action("get_task")],
+                        [action("get_task", task_id="ST-101")], [])
+    result = await Run(db, "x", "查课程和学习任务", model=model, today=FIRST, strategy="direct").execute()
+    assert result["meta"]["status"] == "completed"
+    assert [c["name"] for c in result["meta"]["calls"]] == ["read_courses", "get_task"]
+    assert "task_id" in json.loads(model.reads[2][-1]["content"])["error"]
+    assert json.loads(model.reads[2][2]["content"])["events"]
+    assert json.loads(model.reads[2][0]["content"])["remaining_reads"] == 2
+    assert "本批均未执行" not in str(db.context("x")[1])
+
+
+@pytest.mark.asyncio
+async def test_summary_repairs_format_without_repeating_mcp(db):
+    class RetrySummary(Delegate):
+        async def ask(self, schema, instruction, data, **kwargs):
+            assert schema is Report
+            self.inputs.append(instruction)
+            if len(self.inputs) == 1:
+                return schema.model_validate({"unexpected": "sensitive-value"})
+            return Report(text="已汇总")
+
+    model = RetrySummary([read("study", "查课表")], [])
+    out = await Run(db, "x", "查课表", model=model, today=FIRST, strategy="direct").execute()
+    assert out["reply"] == "已汇总" and len(out["meta"]["calls"]) == 1
+    assert "text (missing)" in model.inputs[1] and "sensitive-value" not in str(out["meta"]["trace"])
 
 
 @pytest.mark.asyncio

@@ -1,11 +1,15 @@
 """Interchangeable Supervisor decisions. Both strategies use the same worker graph."""
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Protocol
+
+from pydantic import ValidationError
 
 from .affairs import TodoRequest
 from .dag import MAX_TASKS
 from .model import Route
 from .planning import PlanTask, plan_for, public_result, validate_plan
+from .retry import CallValidationError, schema_error
 from .store import dump
 
 MAX_ROUNDS = 5
@@ -92,11 +96,31 @@ def observations(run, state):
     return messages
 
 
-def delegated_task(name, args, index, needs):
-    if args.keys() != {"goal"} or not isinstance(args["goal"], str) or not args["goal"].strip():
-        raise ValueError("缺少有效的委派目标")
+def delegated_task(name, args, index, needs, log):
+    # A date hint is part of the request, never a binding on the reader's MCP arguments.
+    if args.keys() & {"tool", "args", "domain", "needs", "inputs", "agent"}:
+        raise CallValidationError(f"{name} 不允许指定工具、权限或依赖", repairable=False)
+    if not isinstance(args.get("goal"), str) or not args["goal"].strip():
+        raise CallValidationError(f"{name} 缺少非空字符串 goal")
+    goal = args["goal"].strip()
+    if args.keys() - {"goal", "day", "date"}:
+        raise CallValidationError(f"{name} 请将所需条件写进 goal，移除其他字段")
+    for key in ("day", "date"):
+        if key not in args:
+            continue
+        hint = args[key]
+        if hint is not None:
+            try:
+                hint = date.fromisoformat(hint).isoformat()
+            except (TypeError, ValueError):
+                raise CallValidationError(f"{name} 请在 goal 中明确有效日期") from None
+            if hint not in goal:
+                goal = f"{goal}（日期 {hint}）"
+        log("Supervisor", f"{name} 已将 {key} 归入委派目标")
+    if len(goal) > 300:
+        raise CallValidationError(f"{name} 的 goal 请缩短至 300 字以内")
     role = "coordination" if name == "coordination_agent" else ROLES[name]
-    return PlanTask(id=f"T{index}", agent=role, needs=needs, goal=args["goal"].strip())
+    return PlanTask(id=f"T{index}", agent=role, needs=needs, goal=goal)
 
 
 def covers_todo(task, reports, todo):
@@ -120,9 +144,7 @@ class Direct:
     """One bounded, native function-calling turn. The runtime owns IDs and dependencies."""
 
     async def decide(self, run, state):
-        today = run.today.isoformat()
-        batches = list(state.get("batches", []))
-        tasks = [PlanTask.model_validate(task) for task in state.get("tasks", [])]
+        batches = state.get("batches", [])
         memory = run.call.schemas.get("save_memory") if not run.memory_write and not batches else None
         reports = state.get("reports", {})
         turn = len(batches) + 1 + sum(bool(r.get("user_selected")) for r in reports.values())
@@ -132,54 +154,85 @@ class Direct:
         tools = agent_tools(memory, selectable)
         allowed = {t["function"]["name"] for t in tools}
         prompt = DIRECT + "\n本轮背景资料：" + dump(run.request)
-        calls, text = await run.model.delegate(prompt, observations(run, state), tools)
+        messages = observations(run, state)
+        for attempt in range(2):
+            calls = []
+            try:
+                calls, text = await run.model.delegate(prompt, messages, tools)
+                decision = self.build(run, state, calls, text, turn, allowed, selectable)
+            except CallValidationError as exc:
+                if attempt or not exc.repairable:
+                    raise
+                messages = run.correction("Supervisor", messages, calls, exc)
+                continue
+            # Never replay a memory write during repair. The entire batch must validate first.
+            for call in calls:
+                if call["name"] == "save_memory":
+                    await run.record_memory(call)
+            return decision
+
+    @staticmethod
+    def build(run, state, calls, text, turn, allowed, selectable):
+        today = run.today.isoformat()
+        batches = list(state.get("batches", []))
+        tasks = [PlanTask.model_validate(task) for task in state.get("tasks", [])]
         if len(calls) > MAX_TASKS:
-            raise ValueError("同轮委派过多")
+            raise CallValidationError(f"同轮委派超过 {MAX_TASKS} 项", repairable=False)
         for c in calls:
-            if (c.get("name") not in allowed or not isinstance(c.get("args"), dict)
-                    or not isinstance(c.get("id"), str) or not c["id"].strip()):
-                raise ValueError("无效的专业 Agent 调用")
+            if not isinstance(c, dict) or not isinstance(c.get("name"), str) or c["name"] not in allowed:
+                raise CallValidationError("该工具不在本轮委派白名单内", repairable=False)
+            if not isinstance(c.get("id"), str) or not c["id"].strip():
+                raise CallValidationError(f"{c['name']} 缺少调用 ID")
+            if not isinstance(c.get("args"), dict):
+                raise CallValidationError(f"{c['name']} 参数必须是 JSON 对象")
+            if c["name"] == "save_memory":
+                run.validate_memory_call(c)
         controls = [c for c in calls if c["name"] not in ROLES]
         if len({c["name"] for c in controls}) != len(controls):
-            raise ValueError("重复控制调用")
+            names = [c["name"] for c in controls]
+            duplicate = next(name for name in names if names.count(name) > 1)
+            raise CallValidationError(f"重复调用 {duplicate}，请合并为一次")
         choices = {c["name"]: c for c in controls}
         if "request_selection" in choices:
             args = choices["request_selection"]["args"]
             if len(calls) != 1 or args.keys() != {"source"} or args["source"] not in selectable:
-                raise ValueError("选择请求必须只引用一项已有候选来源")
+                raise CallValidationError("选择请求必须只引用一项已有候选来源", repairable=False)
             return Decision(Route(intent="query", day=today, tasks=tasks), tasks, again=True,
                             batches=batches, selection=args["source"])
         coord, proposal = choices.get("coordination_agent"), choices.get("propose_todo")
         if proposal and coord:
-            raise ValueError("一次只能申请一项变更")
-        todo = TodoRequest.model_validate(proposal["args"]) if proposal else None
+            raise CallValidationError("propose_todo 和 coordination_agent 不可同时调用")
+        try:
+            todo = TodoRequest.model_validate(proposal["args"]) if proposal else None
+        except ValidationError as exc:
+            raise CallValidationError("propose_todo 参数无效，" + schema_error(exc)) from None
         previous = [item["task"] for item in batches[-1]] if batches else []
         batch = []
         for c in calls:
             name, args = c["name"], c["args"]
             if name not in ROLES:
                 continue
-            task = delegated_task(name, args, len(tasks) + 1, previous)
+            task = delegated_task(name, args, len(tasks) + 1, previous, run.log)
             if any((t.agent, t.goal) == (task.agent, task.goal) for t in tasks):
                 continue
             tasks.append(task)
             batch.append({"task": task.id, "call": {"id": c["id"], "type": "function",
-                          "function": {"name": name, "arguments": dump(args)}}})
+                          "function": {"name": name, "arguments": dump({"goal": task.goal})}}})
         if todo and not any(covers_todo(t, state.get("reports", {}), todo) for t in tasks):
             # The proposal cannot write anything. Verify its target through a scoped reader first.
             tasks.append(PlanTask(id=f"T{len(tasks)+1}", agent=todo.domain, needs=previous,
                                   goal="核对待办目标与当前状态"))
         if coord:
             if not tasks:
-                raise ValueError("协调前缺少已查资料")
+                raise CallValidationError("coordination_agent 缺少输入，请先委派相关领域的查询")
             tasks.append(delegated_task(coord["name"], coord["args"], len(tasks)+1,
-                                        [t.id for t in tasks]))
+                                        [t.id for t in tasks], run.log))
+        if len(tasks) > MAX_TASKS:
+            raise CallValidationError(f"累计委派超过 {MAX_TASKS} 项", repairable=False)
         if tasks:
             validate_plan(tasks)
-        if "save_memory" in choices:
-            await run.record_memory(choices["save_memory"])
         if not tasks:
-            if run.memory_write:
+            if "save_memory" in choices or run.memory_write:
                 return Decision(Route(intent="memory", day=today), [])
             return Decision(Route(intent="clarify", day=today,
                                   question=text[:500] if text and text != "完成" else "请补充要查询的事项或日期。"), [])

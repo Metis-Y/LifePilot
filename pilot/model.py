@@ -9,6 +9,7 @@ from .config import provider, setting
 from .dag import MAX_TASKS
 from .planning import READERS, PlanTask
 from .readers import MAX_READS, ReadValidationError
+from .retry import CallValidationError
 from .store import dump
 
 Domain = Literal["work", "study", "life"]
@@ -127,7 +128,7 @@ class Model:
     async def delegate(self, prompt, messages, tools):
         response = await self._invoke(prompt, messages, tools, parallel=True)
         if response.invalid_tool_calls:
-            raise ValueError("专业 Agent 调用参数无效")
+            raise CallValidationError("委派参数无法解析为 JSON 对象，请按工具定义重发本批调用")
         return response.tool_calls, response.text.strip()
 
     async def request_read(self, messages, tool, day, domain):
@@ -149,6 +150,8 @@ class Model:
         response = await self._invoke(prompt, messages, tool if parallel else [tool], parallel=parallel)
         if response.invalid_tool_calls:
             raise ReadValidationError("工具调用格式无效")
+        if not parallel and len(response.tool_calls) > 1:
+            raise ReadValidationError("定向任务仅允许一次查询，请只发出一个调用")
         if not response.tool_calls:
             if messages[-1]["role"] == "tool":
                 return None

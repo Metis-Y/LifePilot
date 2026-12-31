@@ -60,7 +60,10 @@ async def test_save_memory_then_query_and_update_across_threads(monkeypatch, tmp
                 "name": "save_memory", "arguments": json.dumps({"content": quote, "kind": "semantic"})}}])
         if data.get("tools"):
             assert [t["function"]["name"] for t in data["tools"]] == ["read_courses"]
-            assert messages[1:] == [{"role": "user", "content": mixed}]
+            user, = messages[1:]
+            context = json.loads(user["content"])
+            assert user["role"] == "user" and context["question"] == mixed
+            assert context["today"] == "2026-11-01" and "now" not in context
             return completion(calls=[read_call("read_courses")])
         assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "assistant", "tool"]
         assert messages[3]["tool_call_id"] == "memo"

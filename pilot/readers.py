@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 from .affairs import TodoRequest, check_range, describe_task
 from .planning import PlanTask
+from .retry import CallValidationError
 from .tools import READ_TOOLS, ROLE_TOOLS, SHARED
 
 MAX_READS = 3
@@ -16,7 +17,7 @@ ARGUMENTS = {
 }
 
 
-class ReadValidationError(ValueError):
+class ReadValidationError(CallValidationError):
     """A fixed diagnostic safe to include in the execution trace."""
 
 
@@ -31,24 +32,28 @@ def allowed_tools(task):
 
 
 def authorize(task, day, name, args, *, fixed_day=True):
-    if name not in allowed_tools(task) or not isinstance(args, dict):
-        raise ReadValidationError("工具或参数未授权")
+    if name not in allowed_tools(task):
+        raise ReadValidationError("工具或参数未授权", repairable=False)
+    if not isinstance(args, dict):
+        raise ReadValidationError(f"{name} 参数必须是 JSON 对象")
     fields = ARGUMENTS.get(name, {"day"})
+    if "domain" in args:
+        raise ReadValidationError(f"{name} 工具参数超出范围，domain 由系统指定", repairable=False)
     if args.keys() - fields:
-        raise ReadValidationError("工具参数超出范围")
+        raise ReadValidationError(f"{name} 工具参数超出范围，只接受 {', '.join(sorted(fields))}")
     if "day" in fields and not args.get("day"):
-        raise ReadValidationError("缺少查询日期")
+        raise ReadValidationError(f"{name} 缺少查询日期 day")
     if "day" in fields and fixed_day and args["day"] != day:
         raise ReadValidationError("日期与计划不符")
     for key in ("task_id", "keyword", "sender"):
         if key in args and (not isinstance(args[key], str) or len(args[key]) > 120):
-            raise ReadValidationError("无效的查询条件")
+            raise ReadValidationError(f"{name} 无效的查询条件，{key} 须为 120 字以内的字符串")
     if name == "get_task" and not args.get("task_id", "").strip():
-        raise ReadValidationError("缺少任务编号")
+        raise ReadValidationError("get_task 缺少任务编号 task_id")
     if args.get("status", "open") not in ("open", "done", "all", "undated", "overdue"):
-        raise ReadValidationError("未知的待办状态")
+        raise ReadValidationError("list_tasks 未知的待办状态，status 只接受 open/done/all/undated/overdue")
     if "tracked_only" in args and type(args["tracked_only"]) is not bool:
-        raise ReadValidationError("无效的待办范围")
+        raise ReadValidationError("list_tasks 无效的待办范围，tracked_only 须为布尔值")
     if name == "search_messages" and args.get("end") is None:
         args = dict(args, end=day)
     try:
@@ -58,7 +63,7 @@ def authorize(task, day, name, args, *, fixed_day=True):
                 raise ValueError
         check_range(args.get("start"), args.get("end"))
     except (TypeError, ValueError):
-        raise ReadValidationError("查询日期或日期范围无效") from None
+        raise ReadValidationError(f"{name} 查询日期或日期范围无效，使用 YYYY-MM-DD 且 start 不晚于 end") from None
     return dict(args, domain=task["agent"]) if name in SHARED else args
 
 
