@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from pilot.baseline import BASE, sample, sample_store
+from pilot.baseline import BASE, sample, sample_store, suite_cases, summarize_run
 from pilot.evaluate import (Review, apply_review, cases, evaluate_case, expected_items, matches_facts,
                             recall_at_four, review_answer, review_material, summarize, valid_plan)
 from pilot.expanded import expanded_cases
@@ -23,6 +23,31 @@ def test_baseline_composition_and_references(tmp_path):
     store = Store(tmp_path / "sample.db", first=BASE)
     for case in students:
         assert [t["id"] for t in facts(store, case)["tasks"]] == list(case.ids)
+
+
+def test_full_suite_has_no_overlap_or_fixture_leakage(tmp_path):
+    picked = suite_cases("all")
+    assert len(picked) == len({c.request for _, c in picked}) == 144
+    assert [c for source, c in picked if source == "regression"] == list(cases())
+    assert [c for _, c in suite_cases("baseline")] == sample()
+    assert all(item in picked for item in suite_cases("baseline"))
+    assert picked[-24:] == suite_cases("expanded")
+    for source, count, memories in (("regression", 112, 50), ("student", 8, 50), ("expanded", 24, 150)):
+        assert sum(part == source for part, _ in picked) == count
+        db = sample_store(tmp_path / f"{source}.db", source)
+        assert len(db.rows("SELECT id FROM memories")) == memories
+
+
+def test_summarize_run_keeps_judge_tokens_separate_and_missing_usage_unknown():
+    row = dict(success=True, facts_passed=True, recall=None, tools=True, tool_count=1, tokens=100,
+               usage=dict(sent=1, responses=[dict(tokens=100)]),
+               judge_usage=dict(sent=1, responses=[dict(tokens=25)]))
+    pending = dict(row, success=None, judge_usage=dict(sent=1, responses=[]))
+    assert summarize_run([row])["judge_tokens"] == 25
+    summary = summarize_run([row, pending])
+    assert summary["passed"] == summary["pending"] == 1
+    assert summary["task_success"] is None and summary["judge_tokens"] is None
+    assert summary["main_tokens"] == 200 and summary["main_requests"] == 2
 
 
 def test_exam_time_is_distinct_from_revision_deadline(tmp_path):

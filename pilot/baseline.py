@@ -1,4 +1,4 @@
-"""Opt-in paid, stratified first run. Keep one independent record per scenario."""
+"""Opt-in paid evaluation. Isolate each scenario and save its result immediately."""
 import argparse
 import asyncio
 import json
@@ -33,6 +33,32 @@ def sample():
         groups[case.group].append(case)
     fixed = [groups[group][i] for group, indices in SELECTION.items() for i in indices]
     return fixed + list(student_cases())
+
+
+def suite_cases(suite):
+    """The 24-case baseline is a subset of the first two collections."""
+    if suite == "baseline":
+        return [("student" if isinstance(c, StudentCase) else "regression", c) for c in sample()]
+    if suite == "expanded":
+        return [("expanded", c) for c in expanded_cases()]
+    if suite != "all":
+        raise ValueError("未知题集")
+    return ([("regression", c) for c in cases()] + [("student", c) for c in student_cases()]
+            + [("expanded", c) for c in expanded_cases()])
+
+
+def summarize_run(rows):
+    metrics = summarize(rows, "model")
+    metrics.update(passed=sum(r["success"] is True for r in rows),
+                   pending=sum(r["success"] is None for r in rows))
+    for key, label in (("usage", "main"), ("judge_usage", "judge")):
+        if not any(key in r for r in rows):
+            continue
+        sent = sum(r[key]["sent"] for r in rows)
+        tokens = [res["tokens"] for r in rows for res in r[key]["responses"]]
+        metrics[label + "_requests"] = sent
+        metrics[label + "_tokens"] = sum(tokens) if len(tokens) == sent and None not in tokens else None
+    return metrics
 
 
 def save(path, payload):
@@ -118,7 +144,9 @@ async def main(review=False, suite="baseline"):
     judge = Model(judge=True) if review else None
     if not chat.name or review and not judge.name:
         raise SystemExit("请先配置主模型和所需的评审模型。")
-    picked = list(expanded_cases()) if suite == "expanded" else sample()
+    picked = suite_cases(suite)
+    if len({c.request for _, c in picked}) != len(picked):
+        raise SystemExit("题库含重复请求，已停止发送。")
     revision = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     started = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output = Path("runtime") / (suite + "-" + started)
@@ -127,38 +155,48 @@ async def main(review=False, suite="baseline"):
                     orchestration=setting("ORCHESTRATION", "planned"),
                     embedding=chat.embedding, judge=judge.name if judge else None, thinking=False,
                     suite_version=SUITE_VERSION, review_protocol=REVIEW_PROTOCOL if judge else None,
-                    cases=[asdict(c) for c in picked])
+                    cases=[dict(collection=source, **asdict(c)) for source, c in picked])
     save(output / "manifest.json", settings)
     print(output, flush=True)
     # Separate stores and thread IDs. Never connect to the user's PostgreSQL or Redis.
     slots = asyncio.Semaphore(3)
     with TemporaryDirectory(dir=output) as tmp:
         root = Path(tmp)
-        vectors = await seed_vectors(root, chat, suite)
+        # Expanded data includes every original memory. The UPDATE below only
+        # matches rows already present in the individual case's own fixture.
+        vectors = await seed_vectors(root, chat, "expanded" if suite == "all" else suite)
 
-        async def run(i, case):
+        async def run(i, source, case):
             async with slots:
-                store = sample_store(root / f"{i}.db", suite)
+                store = sample_store(root / f"{i}.db", source)
                 if vectors:
                     with store.tx() as q:
                         q("UPDATE memories SET embedding=? WHERE id=? AND body=?", vectors, many=True)
                 row = await run_one(case, store, chat, judge)
-                row["id"] = i
+                row.update(id=i, collection=source)
                 save(output / f"case-{i:02}.json", row)
                 print(i, case.group, row.get("error", "recorded"), row["usage"]["sent"], flush=True)
                 return row
 
-        results = await asyncio.gather(*(run(i, c) for i, c in enumerate(picked, 1)))
-    metrics = summarize(results, "model")
-    save(output / "report.json", dict(config=settings, metrics=metrics, cases=results))
+        results = await asyncio.gather(*(run(i, source, c) for i, (source, c) in enumerate(picked, 1)))
+    metrics = summarize_run(results)
+    parts = defaultdict(list)
+    for row in results:
+        parts[row["collection"]].append(row)
+    if suite == "all":
+        # Report the same sample without paying for it twice.
+        selected = {c.request for c in sample()}
+        parts["baseline"] = [r for r in results if r["request"] in selected]
+    breakdown = {key: summarize_run(rows) for key, rows in parts.items()}
+    save(output / "report.json", dict(config=settings, metrics=metrics, breakdown=breakdown, cases=results))
     print(json.dumps(metrics, indent=2))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", action="store_true", required=True, help="Run 24 paid model scenarios")
+    parser.add_argument("--model", action="store_true", required=True, help="Allow paid API requests")
     parser.add_argument("--judge", action="store_true", help="Request independent reviews, one per case")
-    parser.add_argument("--suite", choices=("baseline", "expanded"), default="baseline",
-                        help="Choose the original sample or the separate expanded set")
+    parser.add_argument("--suite", choices=("baseline", "expanded", "all"), default="baseline",
+                        help="Run the baseline sample (24), expanded set (24) or all distinct cases (144)")
     args = parser.parse_args()
     asyncio.run(main(args.judge, args.suite))
