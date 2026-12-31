@@ -108,7 +108,10 @@ async def test_notice_output_drives_two_parallel_reads(store):
             return Answer(text="课程和实习会议均冲突")
 
         async def request_read(self, messages, tool, day, domain):
-            assert messages == [{"role": "user", "content": REQUEST}]
+            assert [m["role"] for m in messages] == ["user"]
+            request = json.loads(messages[0]["content"])
+            assert request["question"] == REQUEST and request["today"] == FIRST.isoformat()
+            assert request["weekday"] == "星期日" and "now" not in request
             return dict(id="same", name=tool["function"]["name"], args={"day": day})
 
     model = Planner(False)

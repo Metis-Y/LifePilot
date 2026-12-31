@@ -2,8 +2,9 @@
 import asyncio
 import json
 import re
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -96,6 +97,37 @@ class BatchReader(Delegate):
         assert parallel
         self.reads.append(messages)
         return SimpleNamespace(tool_calls=next(self.batches), invalid_tool_calls=[])
+
+
+@pytest.mark.asyncio
+async def test_one_local_clock_for_supervisor_reader_and_coordination(db, monkeypatch):
+    moment = datetime(2026, 11, 1, 23, 59, 58).astimezone()
+    local = Mock()
+    local.now.return_value = moment
+    monkeypatch.setattr("pilot.graph.datetime", local)
+    expected = dict(today=DAY, weekday="星期日", now=moment.isoformat(timespec="seconds"))
+
+    class TimedDelegate(Delegate):
+        async def delegate(self, prompt, messages, tools):
+            assert expected.items() <= json.loads(prompt.splitlines()[-1].split("：", 1)[1]).items()
+            return await super().delegate(prompt, messages, tools)
+
+    model = TimedDelegate([read("study", "查明天的课表 2026-11-02")],
+                          [read("coordination", "安排复习时间")])
+    out = await Run(db, "x", "帮我安排明天的复习", model=model, strategy="direct").execute()
+    local.now.assert_called_once_with()
+    assert all(expected.items() <= context.items() for context in model.reads + model.inputs)
+    assert out["meta"]["calls"] == [{"name": "read_courses", "day": "2026-11-02"}]
+    assert out["meta"]["route"]["day"] == "2026-11-02"
+
+
+@pytest.mark.asyncio
+async def test_date_only_run_does_not_inject_real_clock(db):
+    model = Delegate([read("study", "查课表")], [])
+    await Run(db, "x", "今天的课表", model=model, strategy="direct", today=FIRST).execute()
+    assert model.inputs and model.reads
+    for context in model.inputs + model.reads:
+        assert context["today"] == DAY and context["weekday"] == "星期日" and "now" not in context
 
 
 @pytest.mark.asyncio

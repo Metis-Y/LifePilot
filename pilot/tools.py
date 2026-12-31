@@ -38,32 +38,32 @@ def server_for(store, approval=False, *, memory=None):
     @server.tool()
     async def search_messages(domain: Literal["work", "study"], keyword: str = "", sender: str = "",
                               start: str | None = None, end: str | None = None) -> dict[str, Any]:
-        """按关键词、发件人、发布日期范围查邮件与通知。日期为 YYYY-MM-DD，task_id 可供查详情。"""
+        """查邮件或通知原文。sender 匹配发件人，keyword 匹配主题或正文，start/end 筛选发布日期。"""
         return await asyncio.to_thread(affairs.search_messages, store, domain, keyword, sender, start, end)
 
     @server.tool()
     async def list_tasks(domain: affairs.Domain, day: str, keyword: str = "", status: affairs.Status = "open",
                          tracked_only: bool = False, start: str | None = None,
                          end: str | None = None) -> dict[str, Any]:
-        """查任务与个人待办。day 是基准日，start/end 按截止日筛选。overdue 查此前已逾期，undated 查无期限。tracked_only 仅查个人待办。"""
+        """查任务清单和个人待办。day 是逾期基准日，start/end 筛选截止日。undated 查无期限，tracked_only 限定已加入待办。"""
         return await asyncio.to_thread(affairs.list_tasks, store, domain, day, keyword, status,
                                        tracked_only, start, end)
 
     @server.tool()
     async def get_task(domain: affairs.Domain, task_id: str) -> dict[str, Any]:
-        """凭本领域任务编号核实具体要求、依赖、工作量与最新截止时间。"""
+        """已知本领域任务编号时查要求、依赖、预计耗时和截止时间。仅供核实与安排进度。"""
         return await asyncio.to_thread(affairs.get_task, store, domain, task_id)
 
     @server.tool()
     async def read_meeting_notices(day: str) -> dict[str, Any]:
-        """Read structured meeting invitations published on this ISO date, including each target date."""
+        """仅查指定日期发布的组会邀请。day 是发布日，返回的 date 才是开会日。普通会议日程请查 read_work。"""
         first = await asyncio.to_thread(store.rows, "SELECT MIN(day) AS day FROM events")
         return {"events": [], "meetings": meeting_notices(date.fromisoformat(first[0]["day"]),
                                                           date.fromisoformat(day))}
 
     @server.tool()
     async def read_work(day: str) -> dict[str, Any]:
-        """Read work events and simulated Feishu messages for one ISO date."""
+        """按实际举行日期 day 查看已排定的实习会议、项目和工作日程，附带相关飞书消息。"""
         events, notices = await asyncio.gather(
             asyncio.to_thread(store.events, day, "work"),
             asyncio.to_thread(store.rows, "SELECT body FROM notices WHERE day=? ORDER BY id", (day,)),
@@ -72,12 +72,12 @@ def server_for(store, approval=False, *, memory=None):
 
     @server.tool()
     async def read_courses(day: str) -> dict[str, Any]:
-        """Read the course timetable for one ISO date."""
+        """按上课日期 day 查当天课表、已排定的实验和考试等学习日程。"""
         return {"events": await asyncio.to_thread(store.events, day, "study")}
 
     @server.tool()
     async def read_personal(day: str) -> dict[str, Any]:
-        """Read personal events for one ISO date."""
+        """按活动日期 day 查当天运动、聚餐等个人日程。"""
         return {"events": await asyncio.to_thread(store.events, day, "life")}
 
     return server
