@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import httpx
 
 from .config import load_settings, setting
-from .evaluate import BASE, Review, cases, evaluate_case, summarize
+from .evaluate import BASE, REVIEW_PROTOCOL, cases, evaluate_case, review_answer, summarize
 from .model import Model, non_thinking_options
 from .store import Store, dump
 from .student_cases import StudentCase, evaluate_student, student_cases
@@ -77,16 +77,6 @@ async def seed_vectors(root, model):
     return vectors
 
 
-async def review_answer(judge, case, evidence):
-    review = await judge.ask(Review,
-        "独立审核学生事务助手的回答。只按用户要求和给定事实判断。检查日期、来源、任务依赖、"
-        "遗漏和虚构。用户没有要求的参考信息不必全部重复。遇到模拟故障时，应说明信息缺失且不修改。"
-        "有确认卡片代表申请变更，仍需用户确认。卡片和正文不能矛盾。简述判断理由，不超过100字。",
-        dict(today=BASE.isoformat(), request=case.request, reference=evidence.get("reference"),
-             reply=evidence.get("reply"), card=evidence.get("proposal")))
-    return review.model_dump()
-
-
 async def run_one(case, store, chat, judge):
     audit = {"sent": 0, "responses": []}
     evidence = {}
@@ -127,6 +117,7 @@ async def main(review=False):
     settings = dict(revision=revision, started=started, today=BASE.isoformat(), model=chat.name,
                     orchestration=setting("ORCHESTRATION", "planned"),
                     embedding=chat.embedding, judge=judge.name if judge else None, thinking=False,
+                    review_protocol=REVIEW_PROTOCOL if judge else None,
                     cases=[asdict(c) for c in picked])
     save(output / "manifest.json", settings)
     print(output, flush=True)
