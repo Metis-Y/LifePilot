@@ -7,12 +7,30 @@ from .model import Report
 from .store import dump, preference_key
 
 
+def advice_query(question, events):
+    """Look for similar decisions, without importing a whole calendar into the search."""
+    if not re.search("协调|建议|推荐|规划|怎么排|如何安排|帮我安排|调整|改期|偏好|习惯|优先|换个|权衡|取舍|留出|腾出", question):
+        return ""
+    topic = re.sub(r"\d{4}[-年]\d{1,2}[-月]\d{1,2}日?|\d{1,2}月\d{1,2}日|今天|明天|后天", "", question)
+    if any(a["domain"] == "study" and b["domain"] == "work" and a["day"] == b["day"]
+           and a["start_at"] < b["end_at"] and b["start_at"] < a["end_at"]
+           for a in events for b in events):
+        topic += " 课程与会议冲突 调整会议"
+    return topic.strip()
+
+
+def advice_context(memories):
+    """Memory IDs and historical timestamps are for inspection, not scheduling."""
+    return [dict(kind=m["kind"], body=re.sub(r"^\d{4}-\d{2}-\d{2}[，, ]+", "", m["body"])
+                 if m["kind"] == "episodic" else m["body"]) for m in memories]
+
+
 def grams(text):
     text = "".join(c for c in text.lower() if c.isalnum())
     return {text[i:i+2] for i in range(len(text) - 1)} or {text}
 
 
-async def rank_memories(store, model, text, *, semantic_only=False):
+async def rank_memories(store, model, text, *, semantic_only=False, use_vectors=True):
     scope = " WHERE kind='semantic'" if semantic_only else ""
     rows = store.rows("SELECT * FROM memories" + scope + " ORDER BY id")
     terms = grams(text)
@@ -21,7 +39,7 @@ async def rank_memories(store, model, text, *, semantic_only=False):
     for r in rows:
         other = grams(r["body"])
         scores[r["id"]] = len(terms & other) / sqrt(len(terms) * len(other))
-    if model.embedding:
+    if use_vectors and model.embedding:
         missing = [r for r in rows if not r["embedding"] or
                    json.loads(r["embedding"])["model"] != model.embedding]
         for i in range(0, len(missing), 32):
@@ -52,14 +70,24 @@ async def rank_memories(store, model, text, *, semantic_only=False):
     return ranked, embedding
 
 
-async def recall(store, model, text, k=4):
-    ranked, _ = await rank_memories(store, model, text)
+async def recall(store, model, text, k=4, *, use_vectors=True):
+    ranked, _ = await rank_memories(store, model, text, use_vectors=use_vectors)
     # Prevent many similar past episodes from hiding all explicit preferences.
     selected = []
     for row in ranked:
         if row["kind"] not in {r["kind"] for r in selected}:
             selected.append(row)
-    selected.extend(r for r in ranked if r not in selected)
+    for row in ranked:
+        if len(selected) >= k:
+            break
+        if row in selected:
+            continue
+        # Near-duplicate episodes often differ only by date.
+        terms = grams(row["body"])
+        if any(len(terms & other) / len(terms | other) >= .7
+               for other in (grams(s["body"]) for s in selected if s["kind"] == row["kind"])):
+            continue
+        selected.append(row)
     return [{key: r[key] for key in ("id", "kind", "body")} for r in selected[:k]]
 
 

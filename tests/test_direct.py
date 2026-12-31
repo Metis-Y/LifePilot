@@ -620,6 +620,34 @@ async def test_supervisor_can_finish_without_another_synthesis_call(db):
 
 
 @pytest.mark.asyncio
+async def test_factual_comparison_does_not_embed_or_attach_memory(db, monkeypatch):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("factual comparison should skip recall")
+
+    monkeypatch.setattr("pilot.graph.recall", unexpected)
+    model = Delegate([read("work", "今天会议"), read("study", "今天课表"), read("coordination", "检查冲突")])
+    out = await Run(db, "x", "今天会议和课程重叠吗？", model=model, today=FIRST, strategy="direct").execute()
+    assert not out["meta"]["memories"] and not model.inputs[-1]["memories"]
+
+
+@pytest.mark.asyncio
+async def test_advice_uses_optional_memory_without_importing_old_dates(db):
+    model = Delegate([read("work", "明天 2026-11-02"), read("study", "明天 2026-11-02"),
+                      read("coordination", "提出建议")])
+    model.embedding = "unavailable"
+
+    async def offline(*args):
+        raise TimeoutError
+
+    model.embed = offline
+    out = await Run(db, "x", "帮我协调明天的会议和课程", model=model, today=FIRST, strategy="direct").execute()
+    assert out["meta"]["status"] == "completed" and out["meta"]["memories"]
+    data = model.inputs[-1]
+    assert data["day"] == "2026-11-02"
+    assert all(set(m) == {"kind", "body"} and not m["body"].startswith("2026-") for m in data["memories"])
+
+
+@pytest.mark.asyncio
 async def test_direct_mixed_memory_and_read(db):
     model = Delegate([action("save_memory", content="周二晚上只看书"), read("study", "查今天课表")], [])
     result = await Run(db, "x", "周二晚上只看书，查一下课表", model=model, today=FIRST,
