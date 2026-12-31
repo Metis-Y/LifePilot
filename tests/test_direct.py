@@ -235,7 +235,8 @@ async def test_parallel_timeout_keeps_other_results_without_proposing_a_change(d
         timeout.schemas = call.schemas
         out = await Run(db, "x", "查询实验和课程", model=model, today=FIRST, strategy="direct").execute(timeout)
     assert out["meta"]["status"] == "failed" and "proposal" not in out["meta"]
-    assert "ST-101" in out["reply"] and "不可用" in out["reply"]
+    title = db.rows("SELECT title FROM assignments WHERE id='ST-101'")[0]["title"]
+    assert title in out["reply"] and "不可用" in out["reply"]
     assert [r["name"] for r in out["meta"]["calls"]] == ["get_task", "read_courses", "read_courses"]
     assert len([m for m in db.context("x")[1] if m["role"] == "tool"]) == 2
 
@@ -264,7 +265,8 @@ async def test_parallel_overflow_reports_only_executed_reads(db):
                         [action("get_task", task_id=f"ST-10{i}") for i in (1, 2, 3)])
     out = await Run(db, "x", "课程和学习任务", model=model, today=FIRST, strategy="direct").execute()
     assert out["meta"]["status"] == "failed" and "proposal" not in out["meta"]
-    assert "部分查询未执行" in out["reply"] and "ST-101" in out["reply"] and "ST-102" in out["reply"]
+    tasks = db.rows("SELECT title FROM assignments WHERE id IN ('ST-101','ST-102')")
+    assert "部分查询未执行" in out["reply"] and all(t["title"] in out["reply"] for t in tasks)
     assert len(out["meta"]["calls"]) == 3
     assert [len(m["tool_calls"]) for m in db.context("x")[1] if "tool_calls" in m] == [1, 2]
 
@@ -611,11 +613,11 @@ async def test_supervisor_can_finish_without_another_synthesis_call(db):
     class Final(Delegate):
         async def delegate(self, prompt, messages, tools):
             calls, _ = await super().delegate(prompt, messages, tools)
-            return calls, "今天有迭代复盘。"
+            return calls, "今天有产品设计周会。"
 
     model = Final([read("work", "查今天会议")], [])
     result = await Run(db, "x", "查会议", model=model, today=FIRST, strategy="direct").execute()
-    assert not model.inputs and result["reply"] == "今天有迭代复盘。"
+    assert not model.inputs and result["reply"] == "今天有产品设计周会。"
     assert "notices" not in model.observed[1][0]
 
 

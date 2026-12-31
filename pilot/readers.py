@@ -4,6 +4,7 @@ import re
 from datetime import date, timedelta
 
 from .affairs import TodoRequest, check_range, describe_task
+from .dag import MAX_TASKS
 from .planning import PlanTask
 from .retry import CallValidationError
 from .tools import READ_TOOLS, ROLE_TOOLS, SHARED
@@ -126,6 +127,7 @@ def absorb(report, name, payload, question):
             # Keep the original field for planned references. Multiple details also form a list.
             previous = report.get("task")
             report["task"] = value
+            report["task_reason"] = payload.get("reason")
             if previous:
                 rows = [previous, *rows]
                 key = "tasks"
@@ -147,6 +149,10 @@ def absorb(report, name, payload, question):
 
 
 def describe_items(report, question):
+    def task_line(item):
+        prefix = f"{item['id']} · " if "编号" in question or item["id"] in question else ""
+        return prefix + describe_task(item)
+
     multi_day = any(e["day"] != report["day"] for e in report["events"])
     lines = [(e["day"] + " " if multi_day else "") +
              f"{e['start_at']}–{e['end_at']}  {e['title']} · {e['place']}" for e in report["events"]]
@@ -156,16 +162,16 @@ def describe_items(report, question):
         lines.append(f"{msg['sent_at']} · {msg['channel']} · {msg['sender']} · {msg['subject']}\n{msg['body']}")
     for t in report.get("tasks", []):
         if t["id"] != (report.get("task") or {}).get("id"):
-            lines.append(f"{t['id']} · {describe_task(t)}")
+            lines.append(task_line(t))
     if "task" in report:
         t = report["task"]
         if not t:
-            lines.append("没有唯一匹配的任务，请核对名称或来源")
+            lines.append(report.get("task_reason") or "没有唯一匹配的任务，请核对名称或来源")
         else:
             tracked = "已加入待办" if t["tracked"] else "未加入待办"
-            lines.append(f"{t['id']} · {describe_task(t)}\n{t['source']} · {tracked}\n{t['details'] or ''}")
+            lines.append(f"{task_line(t)}\n{t['source']} · {tracked}\n{t['details'] or ''}")
             if t.get("depends_on"):
-                lines.append("前置事项 · " + t["depends_on"])
+                lines.append("前置事项 · " + (t.get("depends_title") or t["depends_on"]))
     if report.get("truncated"):
         lines.append("仅显示部分结果，可缩小查询范围。")
     return "\n".join(lines) or "没有记录"
@@ -180,7 +186,9 @@ def demo_task_id(question):
 def demo_request(question, day, domains):
     """Route offline samples only. The live Supervisor supplies its own plan."""
     number = demo_task_id(question)
-    if not number and not re.search("待办|导师|实验|竞赛|比赛|考试|邮件|通知|截止|逾期|项目任务|项目开发|联调|作业|任务编号", question):
+    titles = re.findall("「([^」]+)」", question)
+    named_lookup = titles and re.search("查|任务|多久|几分钟|先完成|期限", question)
+    if not number and not named_lookup and not re.search("待办|导师|实验|竞赛|比赛|考试|邮件|通知|截止|逾期|项目任务|项目开发|联调|作业|任务编号", question):
         return None
     if re.search("(?<!实习)导师|实验|竞赛|比赛|考试|作业", question) and "study" not in domains:
         domains.append("study")
@@ -213,6 +221,17 @@ def demo_request(question, day, domains):
                                   needs=["Mail"], inputs={"task_id": "Mail.messages.0.task_id"},
                                   tool="get_task", goal="核对关联任务详情"))
         return dict(intent="query", day=day, tasks=tasks, todo=todo)
+    if not todo and len(titles) > 1:
+        hints = {"study": "学习|课程|实验|作业|考试|竞赛|比赛|复习",
+                 "work": "工作|实习|项目|联调|开发|接口|测试|评审",
+                 "life": "生活|个人|聚餐|运动|快递|归还|续借|预订|训练"}
+        tasks = []
+        for i, title in enumerate(titles, 1):
+            roles = [role for role, pattern in hints.items() if re.search(pattern, title)] or domains
+            if len(roles) != 1 or i > MAX_TASKS:
+                return dict(intent="clarify", day=day, question="请按学习、工作或生活分组告诉我要查的任务。")
+            tasks.append(PlanTask(id=f"T{i}", agent=roles[0], tool="get_task", goal=f"「{title}」"))
+        return dict(intent="query", day=day, tasks=tasks)
     tasks = [PlanTask(id=f"T{i}", agent=d, goal=question[:300])
              for i, d in enumerate(domains or list(READ_TOOLS), 1)]
     return dict(intent="query", day=day, tasks=tasks, todo=todo)
@@ -227,10 +246,10 @@ def demo_step(task, day, question, previous, todo, inputs):
     if previous.get("exchanges") and "messages" not in previous and "tasks" not in previous:
         return None
     number = inputs.get("task_id") or demo_task_id(question) or (todo or {}).get("task_id")
-    if fixed == "get_task" or number:
+    if number:
         return "get_task", {"task_id": number}
     if fixed != "search_messages":
-        titles = re.findall("「([^」]+)」", question)
+        titles = re.findall("「([^」]+)」", task.get("goal") or question)
         if titles and not (todo and todo["action"] == "add" and "新建" in question):
             return "get_task", {"title": titles[0]}
     topic = next((item for item in ("实验", "竞赛", "考试", "联调", "项目", "聚餐", "运动", "作业")

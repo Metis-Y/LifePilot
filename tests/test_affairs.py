@@ -83,6 +83,18 @@ def test_missing_title_cannot_create_a_blank_todo(store):
 
 
 @pytest.mark.asyncio
+async def test_named_tasks_are_dispatched_separately(store):
+    titles = ["程序设计竞赛报名", "确认社团迎新聚餐人数"]
+    question = f"「{titles[0]}」和「{titles[1]}」分别什么时候截止？"
+    out = await Run(store, "x", question, today=FIRST, model=Model(False)).execute()
+    assert out["meta"]["status"] == "completed"
+    assert [t["agent"] for t in out["meta"]["tasks"]] == ["study", "life"]
+    assert [c["name"] for c in out["meta"]["calls"]] == ["get_task", "get_task"]
+    assert all(title in out["reply"] for title in titles)
+    assert "ST-103" not in out["reply"] and "LF-101" not in out["reply"]
+
+
+@pytest.mark.asyncio
 async def test_follow_up_receipts_and_stop(store):
     model = Reader()
     out = await Run(store, "x", "实验截止时间", model=model, today=FIRST).execute()

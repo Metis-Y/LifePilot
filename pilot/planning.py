@@ -82,7 +82,7 @@ def valid_path(spec, path):
     if field == "meeting":
         return len(tail) == 1 and tail[0] in MEETING_FIELDS
     if field == "task":
-        return len(tail) == 1 and tail[0] in TASK_FIELDS | {"details", "depends_on"}
+        return len(tail) == 1 and tail[0] in TASK_FIELDS | {"details", "depends_on", "depends_title"}
     if field in ("tasks", "messages") and re.fullmatch(r"[0-9]{1,4}", tail[0]):
         allowed = TASK_FIELDS if field == "tasks" else MESSAGE_FIELDS
         return len(tail) == 1 or (len(tail) == 2 and tail[1] in allowed)

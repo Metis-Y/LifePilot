@@ -122,6 +122,10 @@ def get_task(store, domain, task_id=None, title=None):
         return {"task": None, "reason": "当前领域没有找到该事项"}
     task = rows[0]
     task.pop("version")
+    if task.get("depends_on"):
+        parent = store.rows("SELECT title FROM assignments WHERE domain=? AND id=?", (domain, task["depends_on"]))
+        if parent:
+            task["depends_title"] = parent[0]["title"]
     return {"task": task}
 
 
