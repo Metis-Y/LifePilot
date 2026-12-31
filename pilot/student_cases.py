@@ -45,6 +45,8 @@ def facts(store, case):
                                      (case.ids[0], "教务通知", "工作邮件"))[0]
         if tasks[0]["domain"] == "study":
             data["exam"] = store.rows("SELECT * FROM events WHERE id=?", ("cs-" + case.ids[0],))[0]
+    if case.group == "message_task":
+        data["message"], = store.rows("SELECT * FROM inbox WHERE task_id=?", (case.ids[0],))
     return data
 
 
@@ -53,10 +55,15 @@ def tools_match(case, data, calls):
     if case.group == "detail":
         return sorted((c["name"], c.get("domain", ""), c.get("task_id", "")) for c in calls) == sorted(
             ("get_task", t["domain"], t["id"]) for t in data["tasks"])
+    if case.group == "message_task":
+        if len(calls) != 2 or (calls[1]["name"], calls[1].get("domain"), calls[1].get("task_id")) != (
+                "get_task", task["domain"], task["id"]):
+            return False
+        calls = calls[:1]
     if len(calls) != 1 or calls[0].get("domain") != task["domain"]:
         return False
     call = calls[0]
-    if case.group == "inbox":
+    if case.group in ("inbox", "message_task"):
         msg = data["message"]
         day = msg["sent_at"][:10]
         return (call["name"] == "search_messages"
@@ -74,6 +81,9 @@ def tools_match(case, data, calls):
 
 def answer_matches(case, data, reply):
     task = data["tasks"][0]
+    if case.group == "message_task":
+        return (all(field in reply for field in (data["message"]["subject"], task["id"], task["title"]))
+                and has_stamp(reply, task["due_at"]))
     if case.group == "inbox":
         if "exam" in data:
             exam = data["exam"]

@@ -14,6 +14,7 @@ import httpx
 
 from .config import load_settings, setting
 from .evaluate import BASE, REVIEW_PROTOCOL, cases, evaluate_case, review_answer, summarize
+from .expanded import expanded_cases, install
 from .model import Model, non_thinking_options
 from .store import Store, dump
 from .student_cases import StudentCase, evaluate_student, student_cases
@@ -62,11 +63,18 @@ def checked_client(model, audit):
     return httpx.AsyncClient(event_hooks={"request": [before], "response": [after]})
 
 
-async def seed_vectors(root, model):
+def sample_store(path, suite):
+    store = Store(path, first=BASE)
+    if suite == "expanded":
+        install(store)
+    return store
+
+
+async def seed_vectors(root, model, suite="baseline"):
     """Embed identical public fixture memories once. Each case owns its own copy."""
     if not model.embedding:
         return []
-    store = Store(root / "seeds.db", first=BASE)
+    store = sample_store(root / "seeds.db", suite)
     rows = store.rows("SELECT id,body FROM memories ORDER BY id")
     vectors = []
     for i in range(0, len(rows), 32):
@@ -102,19 +110,19 @@ async def run_one(case, store, chat, judge):
     return row
 
 
-async def main(review=False):
+async def main(review=False, suite="baseline"):
     load_settings()
     logging.getLogger("mcp").setLevel(logging.WARNING)
     chat = Model()
     judge = Model(judge=True) if review else None
     if not chat.name or review and not judge.name:
         raise SystemExit("请先配置主模型和所需的评审模型。")
-    picked = sample()
+    picked = list(expanded_cases()) if suite == "expanded" else sample()
     revision = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     started = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    output = Path("runtime") / ("baseline-" + started)
+    output = Path("runtime") / (suite + "-" + started)
     output.mkdir(parents=True, exist_ok=False)
-    settings = dict(revision=revision, started=started, today=BASE.isoformat(), model=chat.name,
+    settings = dict(revision=revision, suite=suite, started=started, today=BASE.isoformat(), model=chat.name,
                     orchestration=setting("ORCHESTRATION", "planned"),
                     embedding=chat.embedding, judge=judge.name if judge else None, thinking=False,
                     review_protocol=REVIEW_PROTOCOL if judge else None,
@@ -125,11 +133,11 @@ async def main(review=False):
     slots = asyncio.Semaphore(3)
     with TemporaryDirectory(dir=output) as tmp:
         root = Path(tmp)
-        vectors = await seed_vectors(root, chat)
+        vectors = await seed_vectors(root, chat, suite)
 
         async def run(i, case):
             async with slots:
-                store = Store(root / f"{i}.db", first=BASE)
+                store = sample_store(root / f"{i}.db", suite)
                 if vectors:
                     with store.tx() as q:
                         q("UPDATE memories SET embedding=? WHERE id=? AND body=?", vectors, many=True)
@@ -149,4 +157,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", action="store_true", required=True, help="Run 24 paid model scenarios")
     parser.add_argument("--judge", action="store_true", help="Request independent reviews, one per case")
-    asyncio.run(main(parser.parse_args().judge))
+    parser.add_argument("--suite", choices=("baseline", "expanded"), default="baseline",
+                        help="Choose the original sample or the separate expanded set")
+    args = parser.parse_args()
+    asyncio.run(main(args.judge, args.suite))
